@@ -307,7 +307,9 @@ public class LedgerCoreService {
                 idem,
                 HoldResponse.class,
                 () -> {
-                    HoldRecord hold = holdRepository.findByHoldNo(holdNo)
+                    // Lock the hold row first (current read) so the ACTIVE check and the
+                    // subsequent account read observe the same committed state.
+                    HoldRecord hold = holdRepository.findByHoldNoForUpdate(holdNo)
                             .orElseThrow(() -> new ResourceNotFoundException("Hold not found: " + holdNo));
                     if (hold.getStatus() != HoldStatus.ACTIVE) {
                         throw new InvalidStateTransitionException(
@@ -405,7 +407,9 @@ public class LedgerCoreService {
                 idem,
                 HoldResponse.class,
                 () -> {
-                    HoldRecord hold = holdRepository.findByHoldNo(holdNo)
+                    // Lock the hold row first (current read) so the ACTIVE check and the
+                    // subsequent account read observe the same committed state.
+                    HoldRecord hold = holdRepository.findByHoldNoForUpdate(holdNo)
                             .orElseThrow(() -> new ResourceNotFoundException("Hold not found: " + holdNo));
                     if (hold.getStatus() != HoldStatus.ACTIVE) {
                         throw new InvalidStateTransitionException(
