@@ -1,5 +1,6 @@
 # LedgerFlow — High-Concurrency Real-Time Billing & Distributed Double-Entry Ledger Engine
 
+[![LedgerFlow CI](https://github.com/pingwenchao/LedgerFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/pingwenchao/LedgerFlow/actions/workflows/ci.yml)
 ![Java 17](https://img.shields.io/badge/Java-17-ED8B00?logo=openjdk&logoColor=white)
 ![Spring Boot 3.4](https://img.shields.io/badge/Spring_Boot-3.4.1-6DB33F?logo=springboot&logoColor=white)
 ![Testcontainers](https://img.shields.io/badge/Testcontainers-52%2F52_Passing-2496ED?logo=docker&logoColor=white)
