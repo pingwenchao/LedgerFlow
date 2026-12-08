@@ -1,0 +1,358 @@
+package com.pingwenchao.ledgerflow;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.pingwenchao.ledgerflow.config.LedgerMetrics;
+import com.pingwenchao.ledgerflow.config.LedgerProperties;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.AccountResponse;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.CreateAccountRequest;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.DepositRequest;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeRequest;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeResponse;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.ReconciliationReportResponse;
+import com.pingwenchao.ledgerflow.dto.MicroChargeEvent;
+import com.pingwenchao.ledgerflow.exception.InsufficientFundsException;
+import com.pingwenchao.ledgerflow.exception.UpstreamBrokerException;
+import com.pingwenchao.ledgerflow.repository.AccountRepository;
+import com.pingwenchao.ledgerflow.repository.LedgerTransactionRepository;
+import com.pingwenchao.ledgerflow.service.BatchLedgerConsumer;
+import com.pingwenchao.ledgerflow.service.LedgerCoreService;
+import com.pingwenchao.ledgerflow.service.MicroBillingService;
+import com.pingwenchao.ledgerflow.service.ReconciliationService;
+import com.pingwenchao.ledgerflow.service.RedisBalanceCacheService;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.awaitility.Awaitility;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+
+/**
+ * 10 Redis Lua Atomic Pre-Deduction + Kafka Batched Persistence + Rollback + DLQ Tests.
+ */
+class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
+
+    @Autowired
+    private LedgerCoreService ledgerService;
+
+    @Autowired
+    private MicroBillingService microBillingService;
+
+    @Autowired
+    private BatchLedgerConsumer batchLedgerConsumer;
+
+    @Autowired
+    private ReconciliationService reconciliationService;
+
+    @Autowired
+    private RedisBalanceCacheService redisCache;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+
+    @Autowired
+    private AccountRepository accountRepository;
+
+    @Autowired
+    private LedgerTransactionRepository txRepository;
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    @Autowired
+    private LedgerProperties props;
+
+    @Autowired
+    private LedgerMetrics metrics;
+
+    private AccountResponse fundedHotWallet(long cents) {
+        AccountResponse acc = ledgerService.createAccount(
+                new CreateAccountRequest("HOT_" + UUID.randomUUID(), "TENANT_HOT", "CNY"));
+        ledgerService.deposit(UUID.randomUUID().toString(), new DepositRequest(acc.id(), cents, "INIT"));
+        return ledgerService.getAccount(acc.id());
+    }
+
+    @Test
+    void test01_singleMicroChargePreDeductsInRedisAndPersistsDoubleEntryViaKafka() {
+        AccountResponse acc = fundedHotWallet(10_000L);
+        String idem = "mch-" + UUID.randomUUID();
+
+        MicroChargeResponse resp = microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 350L, "API_CALL_1"));
+
+        assertThat(resp.remainingCachedBalance()).isEqualTo(9_650L);
+        assertThat(resp.idempotentReplay()).isFalse();
+
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(9_650L);
+            assertThat(txRepository.findByAccountIdAndIdempotencyKey(acc.id(), idem)).isPresent();
+        });
+    }
+
+    @Test
+    void test02_eightyThreadsConcurrentRedisLuaRace_Exact50AcceptedAnd30Rejected_MysqlMatchesZero()
+            throws Exception {
+        AccountResponse acc = fundedHotWallet(5_000L); // 50 * 100 = 5,000
+        int threads = 80;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger accepted = new AtomicInteger();
+        AtomicInteger rejected = new AtomicInteger();
+        List<Future<?>> futures = new ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            futures.add(pool.submit(() -> {
+                ready.countDown();
+                try {
+                    start.await();
+                    microBillingService.chargeMicro(
+                            UUID.randomUUID().toString(),
+                            new MicroChargeRequest(acc.id(), 100L, null));
+                    accepted.incrementAndGet();
+                } catch (InsufficientFundsException ex) {
+                    rejected.incrementAndGet();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+        }
+
+        ready.await(5, TimeUnit.SECONDS);
+        start.countDown();
+        for (Future<?> f : futures) {
+            f.get(20, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+
+        assertThat(accepted.get()).isEqualTo(50);
+        assertThat(rejected.get()).isEqualTo(30);
+        assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id())))
+                .isEqualTo("0");
+
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isZero();
+            ReconciliationReportResponse recon = reconciliationService.runReconciliation();
+            assertThat(recon.anomalyCount()).isZero();
+        });
+    }
+
+    @Test
+    void test03_microChargeSequentialSameIdempotencyKeyHitsRedisIdempotencyWithoutDoubleDeducting() {
+        AccountResponse acc = fundedHotWallet(2_000L);
+        String idem = "mch-dup-" + UUID.randomUUID();
+
+        MicroChargeResponse r1 = microBillingService.chargeMicro(idem, new MicroChargeRequest(acc.id(), 400L, null));
+        MicroChargeResponse r2 = microBillingService.chargeMicro(idem, new MicroChargeRequest(acc.id(), 400L, null));
+
+        assertThat(r1.idempotentReplay()).isFalse();
+        assertThat(r2.idempotentReplay()).isTrue();
+        assertThat(r2.txNo()).isEqualTo(r1.txNo());
+        assertThat(r2.remainingCachedBalance()).isEqualTo(1_600L);
+
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(1_600L));
+    }
+
+    @Test
+    void test04_fortyThreadsConcurrentSameIdempotencyKeyMicroChargeDeductsOnce() throws Exception {
+        AccountResponse acc = fundedHotWallet(3_000L);
+        String sharedKey = "mch-race-" + UUID.randomUUID();
+        int threads = 40;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<MicroChargeResponse>> futures = new ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            futures.add(pool.submit(() -> {
+                ready.countDown();
+                start.await();
+                return microBillingService.chargeMicro(sharedKey, new MicroChargeRequest(acc.id(), 500L, null));
+            }));
+        }
+
+        ready.await(5, TimeUnit.SECONDS);
+        start.countDown();
+        for (Future<MicroChargeResponse> f : futures) {
+            assertThat(f.get(15, TimeUnit.SECONDS)).isNotNull();
+        }
+        pool.shutdown();
+
+        assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id())))
+                .isEqualTo("2500");
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(2_500L));
+    }
+
+    @Test
+    void test05_cacheMissAutomaticallyWarmsFromMysqlAndCompletesMicroCharge() {
+        AccountResponse acc = fundedHotWallet(4_000L);
+        // Simulate Redis cache eviction
+        redisTemplate.delete(RedisBalanceCacheService.balanceKey(acc.id()));
+
+        String idem = "mch-warm-" + UUID.randomUUID();
+        MicroChargeResponse resp = microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 600L, null));
+
+        assertThat(resp.remainingCachedBalance()).isEqualTo(3_400L);
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(3_400L));
+    }
+
+    @Test
+    void test06_cacheEvictedRetryWithAlreadyPersistedIdempotencyKeyHitsMysqlFallbackWithoutRecharging() {
+        AccountResponse acc = fundedHotWallet(5_000L);
+        String idem = "mch-persisted-" + UUID.randomUUID();
+        microBillingService.chargeMicro(idem, new MicroChargeRequest(acc.id(), 1_000L, null));
+
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(4_000L));
+
+        // Evict BOTH Redis balance key and Redis idempotency key to simulate TTL expiry
+        redisTemplate.delete(List.of(
+                RedisBalanceCacheService.balanceKey(acc.id()),
+                RedisBalanceCacheService.idempotencyKey(acc.id(), idem)));
+
+        MicroChargeResponse replay = microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 1_000L, null));
+        assertThat(replay.idempotentReplay()).isTrue();
+        assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(4_000L);
+    }
+
+    @Test
+    void test07_duplicateKafkaEventDeliveryToBatchConsumerIsIdempotentInMysql() {
+        AccountResponse acc = fundedHotWallet(5_000L);
+        String idem = "mch-dup-kafka-" + UUID.randomUUID();
+        MicroChargeEvent event = new MicroChargeEvent(
+                LedgerCoreService.generateNo("MCH"),
+                acc.id(),
+                idem,
+                700L,
+                "DUP_TEST",
+                Instant.now());
+
+        // Deliver the exact same event twice in one batch and once in a subsequent batch
+        batchLedgerConsumer.consumeBatch(List.of(event, event));
+        batchLedgerConsumer.consumeBatch(List.of(event));
+
+        assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(4_300L);
+    }
+
+    @Test
+    void test08_interleavedMultiAccountConcurrentBatchConsumptionOrderedLockingPreventsDeadlocks()
+            throws Exception {
+        AccountResponse a1 = fundedHotWallet(10_000L);
+        AccountResponse a2 = fundedHotWallet(10_000L);
+        AccountResponse a3 = fundedHotWallet(10_000L);
+
+        ExecutorService pool = Executors.newFixedThreadPool(6);
+        List<Future<?>> futures = new ArrayList<>();
+        for (int b = 0; b < 6; b++) {
+            List<MicroChargeEvent> batch = new ArrayList<>(List.of(
+                    new MicroChargeEvent(LedgerCoreService.generateNo("MCH"), a3.id(), UUID.randomUUID().toString(), 100L, null, Instant.now()),
+                    new MicroChargeEvent(LedgerCoreService.generateNo("MCH"), a1.id(), UUID.randomUUID().toString(), 100L, null, Instant.now()),
+                    new MicroChargeEvent(LedgerCoreService.generateNo("MCH"), a2.id(), UUID.randomUUID().toString(), 100L, null, Instant.now())));
+            if (b % 2 == 1) {
+                Collections.reverse(batch);
+            }
+            futures.add(pool.submit(() -> batchLedgerConsumer.consumeBatch(batch)));
+        }
+        for (Future<?> f : futures) {
+            f.get(15, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+
+        assertThat(ledgerService.getAccount(a1.id()).availableBalance()).isEqualTo(9_400L);
+        assertThat(ledgerService.getAccount(a2.id()).availableBalance()).isEqualTo(9_400L);
+        assertThat(ledgerService.getAccount(a3.id()).availableBalance()).isEqualTo(9_400L);
+    }
+
+    @Test
+    void test09_kafkaPublishFailureTriggersRollbackLuaRestoringRedisBalanceAndAllowingCleanRetry() {
+        AccountResponse acc = fundedHotWallet(3_000L);
+        String idem = "mch-failover-" + UUID.randomUUID();
+
+        // Subclass overriding publishToKafka to simulate broker outage right after Redis Lua deduction
+        MicroBillingService failingService = new MicroBillingService(
+                redisCache, accountRepository, txRepository, kafkaTemplate, props, metrics) {
+            @Override
+            protected void publishToKafka(MicroChargeEvent event) {
+                throw new RuntimeException("Simulated Kafka broker timeout");
+            }
+        };
+
+        assertThatThrownBy(() -> failingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 1_200L, null)))
+                .isInstanceOf(UpstreamBrokerException.class);
+
+        // Verify Redis balance was atomically restored to 3,000 and idempotency key cleared!
+        assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id())))
+                .isEqualTo("3000");
+        assertThat(redisTemplate.hasKey(RedisBalanceCacheService.idempotencyKey(acc.id(), idem)))
+                .isFalse();
+
+        // Now retry with the exact same Idempotency-Key on healthy service -> succeeds cleanly!
+        MicroChargeResponse recovered = microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 1_200L, null));
+        assertThat(recovered.idempotentReplay()).isFalse();
+        assertThat(recovered.remainingCachedBalance()).isEqualTo(1_800L);
+
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(1_800L));
+    }
+
+    @Test
+    void test10_poisonKafkaEventRetriesThreeTimesAndRoutesToDlqTopic() throws Exception {
+        AccountResponse acc = fundedHotWallet(2_000L);
+        String poisonTxNo = LedgerCoreService.generateNo("POISON");
+        MicroChargeEvent poison = new MicroChargeEvent(
+                poisonTxNo,
+                acc.id(),
+                "poison-" + UUID.randomUUID(),
+                100L,
+                "BAD",
+                Instant.now(),
+                true);
+
+        kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), String.valueOf(acc.id()), poison)
+                .get(5, TimeUnit.SECONDS);
+
+        Map<String, Object> consumerProps = Map.of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ConsumerConfig.GROUP_ID_CONFIG, "dlq-verifier-" + UUID.randomUUID(),
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class,
+                ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+
+        try (Consumer<String, String> dlqConsumer =
+                new DefaultKafkaConsumerFactory<String, String>(consumerProps).createConsumer()) {
+            dlqConsumer.subscribe(List.of(props.getKafka().getMicroChargeDlqTopic()));
+
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                ConsumerRecords<String, String> records = dlqConsumer.poll(Duration.ofMillis(500));
+                List<String> payloads = new ArrayList<>();
+                records.forEach(r -> payloads.add(r.value()));
+                assertThat(payloads).anyMatch(v -> v != null && v.contains(poisonTxNo));
+            });
+        }
+    }
+}

@@ -1,0 +1,80 @@
+package com.pingwenchao.ledgerflow.config;
+
+import com.pingwenchao.ledgerflow.dto.MicroChargeEvent;
+import java.util.List;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.TopicPartition;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.config.TopicBuilder;
+import org.springframework.kafka.core.ConsumerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.CommonErrorHandler;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.util.backoff.FixedBackOff;
+
+@Configuration
+public class InfraConfig {
+
+    @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> preDeductRedisScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/pre_deduct.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> rollbackDeductRedisScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/rollback_deduct.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    public NewTopic microChargeTopic(LedgerProperties props) {
+        return TopicBuilder.name(props.getKafka().getMicroChargeTopic())
+                .partitions(4)
+                .replicas(1)
+                .build();
+    }
+
+    @Bean
+    public NewTopic microChargeDlqTopic(LedgerProperties props) {
+        return TopicBuilder.name(props.getKafka().getMicroChargeDlqTopic())
+                .partitions(2)
+                .replicas(1)
+                .build();
+    }
+
+    @Bean
+    public CommonErrorHandler kafkaBatchErrorHandler(
+            KafkaTemplate<String, Object> kafkaTemplate,
+            LedgerProperties props) {
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+                kafkaTemplate,
+                (record, ex) -> new TopicPartition(props.getKafka().getMicroChargeDlqTopic(), 0));
+        // Retry 3 times (interval 100ms) before routing poison records to DLQ
+        return new DefaultErrorHandler(recoverer, new FixedBackOff(100L, 3L));
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, MicroChargeEvent> batchKafkaListenerContainerFactory(
+            ConsumerFactory<String, MicroChargeEvent> consumerFactory,
+            CommonErrorHandler kafkaBatchErrorHandler) {
+        ConcurrentKafkaListenerContainerFactory<String, MicroChargeEvent> factory =
+                new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(consumerFactory);
+        factory.setBatchListener(true);
+        factory.setConcurrency(4);
+        factory.setCommonErrorHandler(kafkaBatchErrorHandler);
+        return factory;
+    }
+}
