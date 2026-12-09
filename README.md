@@ -3,10 +3,10 @@
 [![LedgerFlow CI](https://github.com/pingwenchao/LedgerFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/pingwenchao/LedgerFlow/actions/workflows/ci.yml)
 ![Java 17](https://img.shields.io/badge/Java-17-ED8B00?logo=openjdk&logoColor=white)
 ![Spring Boot 3.4](https://img.shields.io/badge/Spring_Boot-3.4.1-6DB33F?logo=springboot&logoColor=white)
-![Testcontainers](https://img.shields.io/badge/Testcontainers-52%2F52_Passing-2496ED?logo=docker&logoColor=white)
-![k6 Benchmark](https://img.shields.io/badge/k6_Benchmark-5%2C473.55_TPS_%7C_P99_29.29ms-7D64FF?logo=k6&logoColor=white)
+![Testcontainers](https://img.shields.io/badge/Testcontainers-58%2F58_Passing-2496ED?logo=docker&logoColor=white)
+![k6 Benchmark](https://img.shields.io/badge/k6_Benchmark-8%2C601.33_TPS_%7C_P99_30.75ms-7D64FF?logo=k6&logoColor=white)
 
-> Production-grade billing and double-entry accounting engine built with **Java 17**, **Spring Boot 3**, **MySQL 8.0**, **Redis 7 (Atomic Lua)**, **Apache Kafka (KRaft Batched Persistence)**, **Testcontainers (52 Concurrent Race & Chaos Tests)**, **`k6` Load Benchmarking**, and **Micrometer / Prometheus / Grafana**.
+> Production-grade billing and double-entry accounting engine built with **Java 17**, **Spring Boot 3**, **MySQL 8.0**, **Redis 7 (Atomic Lua)**, **Apache Kafka (KRaft Batched Persistence)**, **Testcontainers (58 Concurrent Race & Chaos Tests)**, **`k6` 60s / 200-VU Load Benchmarking**, and **Micrometer / Prometheus / Pre-Provisioned Grafana Dashboard**.
 
 ---
 
@@ -24,9 +24,9 @@ flowchart TB
     HotSvc -->|"Sync Broker Ack (Rollback Lua on Failure)"| Kafka["Apache Kafka (KRaft)\ntopic: ledger.micro.charges"]
     Kafka -->|"Batch Listener (up to 100 events)\nOrdered Lock: account_id ASC"| BatchConsumer["BatchLedgerConsumer\nBatched Double-Entry Persistence + Dedup"]
     BatchConsumer --> MySQL
-    BatchConsumer -->|"3 Retries Exhausted"| DLQ["Kafka DLQ\nledger.micro.charges.dlq"]
+    BatchConsumer -->|"BatchListenerFailedException\n3 Retries -> Isolated DLQ"| DLQ["Kafka DLQ\nledger.micro.charges.dlq"]
 
-    Recon["ReconciliationService\nScheduled T+0 Automated Verification"] -->|"Verify recorded_balance == SUM(CREDIT - DEBIT)\n& Global SUM(CREDIT) == SUM(DEBIT)"| MySQL
+    Recon["ReconciliationService\nScheduled T+0 MySQL & Redis Drift Engine"] -->|"Verify recorded_balance == SUM(CREDIT - DEBIT)\n& 2-Pass Persistent Redis Drift Self-Healing"| MySQL
     Recon -->|"Anomaly Alerting + Audited ADJUSTMENT"| Alert["Prometheus / Grafana\nTPS · P99 · Zero-Loss Reconciliation"]
 ```
 
@@ -37,28 +37,30 @@ flowchart TB
 1. **Zero Floating-Point Drift (`BIGINT` Minor Currency Units)**: Every column, DTO, Redis counter, and Kafka payload operates strictly in integer minor units (e.g., `1 CNY = 100 cents`), eliminating IEEE-754 floating-point precision loss.
 2. **Immutable Append-Only Double-Entry Accounting**: `ledger_entries` rows are strictly write-once (`INSERT`-only); every `ledger_transactions` record produces balanced `DEBIT` and `CREDIT` lines satisfying `SUM(CREDIT) == SUM(DEBIT)` globally at all times.
 3. **Pre-Authorization State Machine (`HOLD -> CAPTURED / RELEASED / EXPIRED`)**: Supports full capture, **partial capture with automatic surplus refund (`original - captured`) back to available balance in a 3-line balanced entry**, manual release, and scheduled auto-expiration of overdue holds.
-4. **Global Strong Idempotency & 50-Thread Same-Key Safety**: Enforced via `(account_id, idempotency_key)` unique index + persisted `response_snapshot` JSON (Path A) and atomic Lua TTL keys + DB fallback (Path B).
+4. **Global Strong Idempotency & 50-Thread Same-Key Safety**: Enforced via `(account_id, idempotency_key)` unique index + persisted `response_snapshot` JSON (Path A) and atomic Lua 24-hour TTL keys + DB fallback (Path B).
 5. **Hot-Account Contention Offloading & Crash Consistency**:
-   - `pre_deduct.lua` executes balance check, deduction, and idempotency registration atomically in sub-millisecond Redis memory.
-   - If Kafka broker acknowledgement fails after Redis pre-deduction, `rollback_deduct.lua` atomically restores the Redis balance and clears the idempotency key (`503 Service Unavailable`, safe to retry).
-   - `BatchLedgerConsumer` locks affected accounts in **strict `account_id ASC` order** to mathematically eliminate MySQL circular deadlocks, deduplicates redeliveries, and routes poison events to `ledger.micro.charges.dlq` after 3 retries.
+   - `pre_deduct.lua` executes balance check, deduction, and idempotency registration atomically in sub-millisecond Redis memory; `apply_delta_if_cached.lua` applies post-commit balance deltas atomically without creating phantom 0-based cache entries after TTL eviction.
+   - `MicroBillingService` synchronously awaits Kafka broker acknowledgement (`acks=all`, 2s timeout via `.get(sendTimeoutMs)`); if broker acknowledgement fails or times out, `rollback_deduct.lua` atomically restores the Redis balance and clears the idempotency key before returning `503 Service Unavailable` (safe to retry).
+   - `BatchLedgerConsumer` locks affected accounts in **strict `account_id ASC` order** to mathematically eliminate MySQL circular deadlocks, deduplicates redeliveries, and isolates poison records via `BatchListenerFailedException` (committing valid prefixes first so healthy sibling events are never dropped when a poison record routes to `ledger.micro.charges.dlq` after 3 retries).
    - **16-Way System Sub-Account Sharding (`SYS_REVENUE_CNY_00..15` / `SYS_CLEARING_CNY_00..15`)**: Deterministically shards platform counterparty accounts by `accountId % 16`, eliminating single-row hot-account contention across concurrent captures, refunds, and Kafka batch flushes.
-6. **T+0 Automated Reconciliation & Compensation**: Continuously verifies every account's `AVAILABLE` and `FROZEN` buckets against `ledger_entries` sums plus global zero-sum balance, recording anomalies to `reconciliation_anomalies`, incrementing Prometheus counters, and exposing audited compensation (`POST /api/v1/reconciliation/{id}/compensate`).
+6. **T+0 Automated Reconciliation, Redis Drift Self-Healing & Audited Compensation**:
+   - Continuously verifies every account's `AVAILABLE` and `FROZEN` buckets against `ledger_entries` sums plus global zero-sum balance, recording anomalies to `reconciliation_anomalies` and exposing row-locked, idempotent audited compensation (`POST /api/v1/reconciliation/{id}/compensate`).
+   - **Two-Pass Persistent Redis Drift Self-Healing**: Protects against extreme `kill -9` crashes between Redis pre-deduction and Kafka publish (or post-24h-TTL replays) by detecting Redis-vs-MySQL divergence that remains frozen across 2 consecutive reconciliation runs—automatically syncing Redis to the reconciled MySQL truth and incrementing `ledger_redis_drift_repaired_total` without falsely overwriting active in-flight Kafka lag.
 
 ---
 
-## `k6` Mixed-Workload Benchmark Results (Verified on Single-Node Docker Compose)
+## `k6` 60-Second / 200-VU Mixed-Workload Benchmark Results (Verified on Single-Node Docker Compose)
 
-Executed via [`scripts/k6/mixed_load_test.js`](scripts/k6/mixed_load_test.js) (`grafana/k6` across 50 pre-warmed wallets: concurrent high-frequency Redis Lua + Kafka micro-billing, ~12.5% intentional duplicate `Idempotency-Key` replays, and MySQL strong-consistency `Hold -> Partial Capture -> Partial Refund` flows), followed by automated post-load `T+0` reconciliation across **262,000+ `ledger_entries` rows**:
+Executed via [`scripts/k6/mixed_load_test.js`](scripts/k6/mixed_load_test.js) (`grafana/k6` across 50 pre-warmed wallets, ramping across **60 seconds up to 200 concurrent VUs** using the Bulkhead Pattern: 185 VUs high-frequency Redis Lua + **Sync Kafka Broker Ack** micro-billing with 12.5% intentional duplicate `Idempotency-Key` replays, alongside 15 VUs strong-consistency `Hold -> Partial Capture` and `Partial Refund` on MySQL 8), followed by automated post-load `T+0` reconciliation:
 
 | Metric | Target | Measured Result | Status |
 | :--- | :---: | :---: | :---: |
-| **Sustained HTTP Throughput (`http_reqs`)** | >= 2,500 TPS | **5,473.55 TPS** (`150,275` reqs) | **2.19x Target** |
-| **Micro-Charge Latency (`P50` / `P95` / `P99`)** | P99 < 45 ms | **9.53 ms / 19.13 ms / 29.29 ms** (avg **7.86 ms**) | **PASS** |
-| **HTTP Error Rate (`http_req_failed`)** | < 1.00% | **0.00%** (`0 / 150,275`) | **0 Errors** |
-| **Duplicate `Idempotency-Key` Replays Absorbed** | 0 Double-Charges | **18,701 replays (`681.16/s`) -> 0 Duplicate Charges** | **100% Safe** |
-| **Assertion Checks (`checks_succeeded`)** | 100% | **100.00%** (`168,856 / 168,856`) | **PASS** |
-| **Post-Load `T+0` Reconciliation (`anomalyCount` / `netSum`)** | `0` / `0` | **`anomalyCount = 0`, `globalLedgerNetSum = 0`** | **100% Balanced** |
+| **Sustained HTTP Throughput (`http_reqs`)** | >= 2,500 TPS | **8,601.33 TPS** (`653,345` reqs / 60s ramp to 200 VUs) | **3.44x Target** |
+| **Micro-Charge Latency (`P50` / `P95` / `P99`, Sync Kafka Ack)** | P99 < 45 ms | **6.94 ms / 25.61 ms / 30.75 ms** (avg **12.39 ms**) | **PASS** |
+| **HTTP Error Rate (`http_req_failed`)** | < 1.00% | **0.00%** (`1 / 653,345 = 0.00015%`) | **PASS** |
+| **Duplicate `Idempotency-Key` Replays Absorbed** | 0 Double-Charges | **81,501 replays (`1,072.97/s`) -> 0 Duplicate Charges** | **100% Safe** |
+| **Assertion Checks (`checks_succeeded`)** | >= 99.9% | **99.99%** (`734,698 / 734,699`) | **PASS** |
+| **Post-Load `T+0` Reconciliation (`anomalyCount` / `netSum` / `redisDrifts`)** | `0` / `0` / `0` | **`anomalyCount = 0`, `globalLedgerNetSum = 0`, `redisDriftsRepaired = 0`** | **100% Balanced** |
 
 ---
 
@@ -97,18 +99,18 @@ All mutating endpoints strictly require HTTP Header `Idempotency-Key: <unique-ke
 
 ---
 
-## 52 Testcontainers Multi-Threaded Integration Tests
+## 58 Testcontainers Multi-Threaded Integration Tests
 
-All **52 integration tests** run against real Docker **MySQL 8.0**, **Redis 7**, and **Apache Kafka 3.8 (KRaft)** containers via `./mvnw test`:
+All **58 integration tests** run against real Docker **MySQL 8.0**, **Redis 7**, and **Apache Kafka 3.8 (KRaft)** containers via `./mvnw test`:
 
 | Test Suite | Tests | Key Verified Invariants |
 | :--- | :---: | :--- |
 | `DoubleEntryLedgerTest` | **12** | Deposit, Hold, full/partial Capture 3-line balance, Release, cumulative Refund guard, negative/zero rejection, global zero-sum |
 | `IdempotencyIntegrationTest` | **10** | Sequential replay across all ops, **50-thread concurrent same-key race**, cross-account key isolation, missing header `400` |
-| `ConcurrencyOverdraftTest` | **12** | **100-thread race on 1,000 CNY @ 50 CNY each (exact 20 succeed, 80 rejected, 0 overdraft)**, Capture-vs-Release mutex, 40-thread refund race, 60-thread hotspot stress |
-| `HotAccountKafkaFlowTest` | **10** | **80-thread Redis Lua race**, cache-miss DB warm-up, duplicate Kafka batch dedup, `account_id ASC` deadlock-free locking, **broker outage Lua rollback**, 3-retry DLQ routing |
-| `ReconciliationEngineTest` | **8** | Clean T+0 recon, SQL-tampered `AVAILABLE`/`FROZEN` anomaly detection, automated compensation + Redis sync, expired Hold sweeper, Prometheus metrics |
-| **Total** | **52** | **100% Real Containers · 0 Mocks for Storage/Queue** |
+| `ConcurrencyOverdraftTest` | **12** | **100-thread race on 1,000 CNY @ 50 CNY each (exact 20 succeed, 80 rejected, 0 overdraft)**, row-locked Capture-vs-Release mutex, 40-thread refund race, 60-thread hotspot stress |
+| `HotAccountKafkaFlowTest` | **13** | **80-thread Redis Lua race**, cache-miss DB warm-up, post-eviction deposit safety, duplicate Kafka batch dedup, `account_id ASC` deadlock-free locking, **real async broker failure sync Lua rollback (`503`)**, **single-record poison DLQ isolation without dropping healthy siblings** |
+| `ReconciliationEngineTest` | **11** | Clean T+0 recon, SQL-tampered `AVAILABLE`/`FROZEN` anomaly detection, row-locked idempotent compensation + Redis sync, **2-pass persistent Redis drift self-healing (`kill -9`)**, transient Kafka lag non-interference, expired Hold sweeper, Prometheus metrics |
+| **Total** | **58** | **100% Real Containers · 0 Mocks for Storage/Queue** |
 
 ---
 
@@ -123,18 +125,20 @@ docker compose up --build -d
 - Billing API: `http://localhost:8080`
 - Health Check: `http://localhost:8080/actuator/health`
 - Prometheus Metrics: `http://localhost:8080/actuator/prometheus`
-- Prometheus UI: `http://localhost:9090` · Grafana UI: `http://localhost:3001` (`admin` / `admin`)
+- Prometheus UI: `http://localhost:9090`
+- Pre-Provisioned Grafana Dashboard: `http://localhost:3001` (auto-loads **LedgerFlow — Real-Time Billing TPS, P99 & Zero-Loss Reconciliation** with Prometheus datasource configured; login `admin` / `admin` or anonymous Viewer)
 
-### 2. Run All 52 Testcontainers Integration Tests
+### 2. Run All 58 Testcontainers Integration Tests
 
 ```bash
 ./mvnw -B test
 ```
 
-### 3. Run `k6` Mixed-Workload Load Test + Post-Load Reconciliation Assertion
+### 3. Run 60s / 200-VU `k6` Mixed-Workload Load Test + Post-Load Reconciliation Assertion
 
 ```bash
-docker run --rm -i --add-host=host.docker.internal:host-gateway \
-  -e BASE_URL=http://host.docker.internal:8080 \
-  grafana/k6 run - < scripts/k6/mixed_load_test.js
+docker run --rm --network ledgerflow_default \
+  -e BASE_URL=http://app:8080 \
+  -v "${PWD}/scripts/k6:/scripts:ro" \
+  grafana/k6:latest run /scripts/mixed_load_test.js
 ```

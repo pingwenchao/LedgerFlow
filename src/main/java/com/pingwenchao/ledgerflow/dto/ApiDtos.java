@@ -119,6 +119,7 @@ public final class ApiDtos {
             long globalLedgerNetSum,
             boolean globalBalanced,
             int anomalyCount,
+            int redisDriftsRepaired,
             List<AnomalyItem> anomalies,
             Instant executedAt) {
     }

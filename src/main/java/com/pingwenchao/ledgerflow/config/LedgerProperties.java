@@ -7,7 +7,7 @@ public class LedgerProperties {
 
     private long idempotencyTtlSeconds = 86400L;
     private long holdDefaultTtlSeconds = 900L;
-    private int optimisticLockMaxRetries = 150;
+    private int optimisticLockMaxRetries = 60;
     private KafkaProps kafka = new KafkaProps();
 
     public long getIdempotencyTtlSeconds() {
@@ -45,6 +45,7 @@ public class LedgerProperties {
     public static class KafkaProps {
         private String microChargeTopic = "ledger.micro.charges";
         private String microChargeDlqTopic = "ledger.micro.charges.dlq";
+        private long sendTimeoutMs = 2000L;
 
         public String getMicroChargeTopic() {
             return microChargeTopic;
@@ -60,6 +61,14 @@ public class LedgerProperties {
 
         public void setMicroChargeDlqTopic(String microChargeDlqTopic) {
             this.microChargeDlqTopic = microChargeDlqTopic;
+        }
+
+        public long getSendTimeoutMs() {
+            return sendTimeoutMs;
+        }
+
+        public void setSendTimeoutMs(long sendTimeoutMs) {
+            this.sendTimeoutMs = sendTimeoutMs;
         }
     }
 }

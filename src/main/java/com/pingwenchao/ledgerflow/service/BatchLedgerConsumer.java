@@ -26,8 +26,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
 public class BatchLedgerConsumer {
@@ -39,6 +42,7 @@ public class BatchLedgerConsumer {
     private final LedgerEntryRepository entryRepository;
     private final LedgerMetrics metrics;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate requiresNewTx;
     private final Map<String, Long> revenueShardIdCache = new ConcurrentHashMap<>();
 
     public BatchLedgerConsumer(
@@ -46,12 +50,15 @@ public class BatchLedgerConsumer {
             LedgerTransactionRepository txRepository,
             LedgerEntryRepository entryRepository,
             LedgerMetrics metrics,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            PlatformTransactionManager txManager) {
         this.accountRepository = accountRepository;
         this.txRepository = txRepository;
         this.entryRepository = entryRepository;
         this.metrics = metrics;
         this.objectMapper = objectMapper;
+        this.requiresNewTx = new TransactionTemplate(txManager);
+        this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     private Long resolveRevenueShardId(Long userAccountId) {
@@ -64,18 +71,42 @@ public class BatchLedgerConsumer {
     @KafkaListener(
             topics = "${ledgerflow.kafka.micro-charge-topic:ledger.micro.charges}",
             containerFactory = "batchKafkaListenerContainerFactory")
-    @Transactional
     public void consumeBatch(List<MicroChargeEvent> events) {
         if (events == null || events.isEmpty()) {
             return;
         }
 
-        for (MicroChargeEvent ev : events) {
-            if (ev.simulatePoison() || ev.amount() <= 0) {
-                throw new IllegalArgumentException("Poison micro-charge event rejected: " + ev.txNo());
+        // Locate the first poison record in Kafka offset order.
+        // If a valid prefix precedes it, commit the prefix in its own DB transaction FIRST,
+        // then throw BatchListenerFailedException(msg, poisonIdx) so Spring Kafka commits
+        // offsets [0..poisonIdx-1], retries and DLQs ONLY the single poison record, and
+        // re-delivers [poisonIdx+1..N-1] cleanly without dropping healthy sibling events!
+        int poisonIdx = -1;
+        for (int i = 0; i < events.size(); i++) {
+            MicroChargeEvent ev = events.get(i);
+            if (ev == null || ev.simulatePoison() || ev.amount() <= 0) {
+                poisonIdx = i;
+                break;
             }
         }
 
+        if (poisonIdx == 0) {
+            MicroChargeEvent bad = events.get(0);
+            throw new BatchListenerFailedException(
+                    "Poison micro-charge event rejected: " + (bad != null ? bad.txNo() : "null"), 0);
+        }
+
+        List<MicroChargeEvent> validSlice = poisonIdx > 0 ? events.subList(0, poisonIdx) : events;
+        requiresNewTx.executeWithoutResult(status -> persistValidBatch(validSlice));
+
+        if (poisonIdx > 0) {
+            MicroChargeEvent bad = events.get(poisonIdx);
+            throw new BatchListenerFailedException(
+                    "Poison micro-charge event rejected: " + bad.txNo(), poisonIdx);
+        }
+    }
+
+    private void persistValidBatch(List<MicroChargeEvent> events) {
         // Collect all user account IDs + their corresponding sharded revenue account IDs as scalar IDs
         // (never loading unlocked entities into Hibernate L1 cache!) and lock strictly in account_id ASC order!
         Set<Long> lockIds = new TreeSet<>();

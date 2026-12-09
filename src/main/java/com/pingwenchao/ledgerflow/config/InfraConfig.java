@@ -39,6 +39,15 @@ public class InfraConfig {
     }
 
     @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> applyDeltaIfCachedRedisScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/apply_delta_if_cached.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
     public NewTopic microChargeTopic(LedgerProperties props) {
         return TopicBuilder.name(props.getKafka().getMicroChargeTopic())
                 .partitions(4)

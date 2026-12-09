@@ -6,8 +6,8 @@ spring:
     username: ${SPRING_DATASOURCE_USERNAME:ledger}
     password: ${SPRING_DATASOURCE_PASSWORD:ledger_dev_pass}
     hikari:
-      maximum-pool-size: 30
-      minimum-idle: 10
+      maximum-pool-size: 50
+      minimum-idle: 15
       connection-timeout: 10000
   jpa:
     open-in-view: false
@@ -70,8 +70,10 @@ management:
 ledgerflow:
   idempotency-ttl-seconds: 86400
   hold-default-ttl-seconds: 900
+  optimistic-lock-max-retries: 60
   hold-expire-cron: "0 */1 * * * *"
   reconciliation-cron: "0 */5 * * * *"
   kafka:
     micro-charge-topic: ledger.micro.charges
     micro-charge-dlq-topic: ledger.micro.charges.dlq
+    send-timeout-ms: 2000

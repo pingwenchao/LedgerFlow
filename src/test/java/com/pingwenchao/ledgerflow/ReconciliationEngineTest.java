@@ -28,7 +28,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
- * 8 T+0 Automated Reconciliation, Anomaly Compensation, Hold Expiry & Prometheus Metrics Tests.
+ * 11 T+0 Automated Reconciliation, Redis Drift Self-Healing, Anomaly Compensation, Hold Expiry & Prometheus Tests.
  */
 class ReconciliationEngineTest extends AbstractIntegrationTest {
 
@@ -199,6 +199,75 @@ class ReconciliationEngineTest extends AbstractIntegrationTest {
         assertThat(resp.getBody())
                 .contains("ledger_idempotency_hit_total")
                 .contains("ledger_reconciliation_anomaly_total")
+                .contains("ledger_redis_drift_repaired_total")
                 .contains("ledger_micro_charge_success_total");
+    }
+
+    @Test
+    void test09_persistentRedisDriftAfterSimulatedKill9IsDetectedAndRepairedOnSecondPass() {
+        // Flush any pre-existing drift from earlier test classes so counts are strictly isolated
+        reconciliationService.runReconciliation();
+        reconciliationService.runReconciliation();
+
+        AccountResponse acc = newFundedWallet(10_000L);
+        String key = RedisBalanceCacheService.balanceKey(acc.id());
+
+        // Simulate process kill -9 right after pre_deduct.lua before Kafka publish:
+        // Redis drops by 700 cents while MySQL never receives the event.
+        redisTemplate.opsForValue().decrement(key, 700L);
+        assertThat(redisTemplate.opsForValue().get(key)).isEqualTo("9300");
+
+        // 1st reconciliation pass: observes suspected drift (-700), waits one cycle to avoid clobbering Kafka lag
+        ReconciliationReportResponse pass1 = reconciliationService.runReconciliation();
+        assertThat(pass1.redisDriftsRepaired()).isZero();
+        assertThat(redisTemplate.opsForValue().get(key)).isEqualTo("9300");
+
+        // 2nd consecutive pass with identical persistent drift -> authoritatively repaired back to MySQL 10,000!
+        ReconciliationReportResponse pass2 = reconciliationService.runReconciliation();
+        assertThat(pass2.redisDriftsRepaired()).isEqualTo(1);
+        assertThat(redisTemplate.opsForValue().get(key)).isEqualTo("10000");
+    }
+
+    @Test
+    void test10_transientRedisDiffDuringActiveKafkaLagIsNotFalsePositiveOverwritten() {
+        reconciliationService.runReconciliation();
+        reconciliationService.runReconciliation();
+
+        AccountResponse acc = newFundedWallet(10_000L);
+        String key = RedisBalanceCacheService.balanceKey(acc.id());
+
+        // Simulate active in-flight Kafka lag: Redis = 9,500 while MySQL = 10,000
+        redisTemplate.opsForValue().decrement(key, 500L);
+        ReconciliationReportResponse pass1 = reconciliationService.runReconciliation();
+        assertThat(pass1.redisDriftsRepaired()).isZero();
+
+        // Traffic keeps flowing before 2nd pass (diff changes from -500 to -800 -> active lag, not stuck crash)
+        redisTemplate.opsForValue().decrement(key, 300L);
+        ReconciliationReportResponse pass2 = reconciliationService.runReconciliation();
+        assertThat(pass2.redisDriftsRepaired()).isZero();
+        assertThat(redisTemplate.opsForValue().get(key)).isEqualTo("9200");
+
+        // Clean up cache key so later tests stay pristine
+        redisTemplate.opsForValue().set(key, "10000");
+    }
+
+    @Test
+    void test11_compensateAnomalyWithSameIdempotencyKeyIsIdempotentReplay() {
+        AccountResponse acc = newFundedWallet(9_000L);
+        jdbcTemplate.update("UPDATE accounts SET available_balance = 9400 WHERE id = ?", acc.id());
+
+        AnomalyItem anomaly = reconciliationService.runReconciliation().anomalies().stream()
+                .filter(a -> a.accountId().equals(acc.id()))
+                .findFirst()
+                .orElseThrow();
+
+        String idem = "comp-idem-" + UUID.randomUUID();
+        AnomalyItem first = reconciliationService.compensateAnomaly(anomaly.id(), idem);
+        AnomalyItem replay = reconciliationService.compensateAnomaly(anomaly.id(), idem);
+
+        assertThat(first.status()).isEqualTo("COMPENSATED");
+        assertThat(replay.status()).isEqualTo("COMPENSATED");
+        assertThat(replay.compensationTx()).isEqualTo(first.compensationTx());
+        assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(9_000L);
     }
 }

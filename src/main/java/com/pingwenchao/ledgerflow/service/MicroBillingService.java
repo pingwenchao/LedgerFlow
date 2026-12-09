@@ -134,14 +134,6 @@ public class MicroBillingService {
                         props.getKafka().getMicroChargeTopic(),
                         String.valueOf(event.accountId()),
                         event)
-                .whenComplete((sendRes, ex) -> {
-                    if (ex != null) {
-                        log.error("Async Kafka broker ack failed for tx {}; executing compensating Lua rollback: {}",
-                                event.txNo(), ex.getMessage());
-                        redisCache.rollbackPreDeduct(
-                                event.accountId(), event.idempotencyKey(), event.amount(), event.txNo());
-                        metrics.recordMicroChargeRollback();
-                    }
-                });
+                .get(props.getKafka().getSendTimeoutMs(), TimeUnit.MILLISECONDS);
     }
 }

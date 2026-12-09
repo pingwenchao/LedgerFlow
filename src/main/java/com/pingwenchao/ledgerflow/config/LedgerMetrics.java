@@ -15,6 +15,7 @@ public class LedgerMetrics {
     private final Counter microChargeSuccess;
     private final Counter microChargeRollback;
     private final Counter reconciliationAnomalies;
+    private final Counter redisDriftRepaired;
     private final Timer microChargeLatency;
 
     public LedgerMetrics(MeterRegistry registry) {
@@ -33,6 +34,9 @@ public class LedgerMetrics {
                 .register(registry);
         this.reconciliationAnomalies = Counter.builder("ledger_reconciliation_anomaly_total")
                 .description("Total reconciliation balance discrepancies detected")
+                .register(registry);
+        this.redisDriftRepaired = Counter.builder("ledger_redis_drift_repaired_total")
+                .description("Total persistent Redis-vs-MySQL balance drifts repaired by reconciliation")
                 .register(registry);
         this.microChargeLatency = Timer.builder("ledger_micro_charge_latency")
                 .description("Latency of high-frequency micro-charge endpoint")
@@ -67,6 +71,12 @@ public class LedgerMetrics {
     public void recordReconciliationAnomalies(int count) {
         if (count > 0) {
             reconciliationAnomalies.increment(count);
+        }
+    }
+
+    public void recordRedisDriftRepaired(int count) {
+        if (count > 0) {
+            redisDriftRepaired.increment(count);
         }
     }
 }

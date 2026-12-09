@@ -166,9 +166,7 @@ public class LedgerCoreService {
                     txRepository.saveAndFlush(tx);
 
                     long userId = user.getId();
-                    long userAvail = user.getAvailableBalance();
                     registerAfterCommit(() -> {
-                        redisCache.warmBalanceIfAbsent(userId, 0L);
                         redisCache.applyDeltaIfCached(userId, req.amount());
                         metrics.recordTx(TxType.DEPOSIT.name());
                     });
@@ -495,6 +493,9 @@ public class LedgerCoreService {
                     revenue.setAvailableBalance(revenue.getAvailableBalance() - req.refundAmount());
                     user.setAvailableBalance(user.getAvailableBalance() + req.refundAmount());
                     orig.setRefundedAmount(orig.getRefundedAmount() + req.refundAmount());
+                    if (orig.getRefundedAmount() >= orig.getAmount()) {
+                        orig.setStatus("REVERSED");
+                    }
 
                     accountRepository.saveAndFlush(revenue);
                     accountRepository.saveAndFlush(user);

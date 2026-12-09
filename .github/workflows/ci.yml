@@ -8,7 +8,7 @@ on:
 
 jobs:
   testcontainers-suite:
-    name: Build & 52 Testcontainers Integration Tests (Java 17 · MySQL 8 · Redis 7 · Kafka)
+    name: Build & 58 Testcontainers Integration Tests (Java 17 · MySQL 8 · Redis 7 · Kafka)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -24,5 +24,5 @@ jobs:
       - name: Make mvnw executable
         run: chmod +x mvnw
 
-      - name: Run all 52 Testcontainers integration tests
+      - name: Run all 58 Testcontainers integration tests
         run: ./mvnw -B verify

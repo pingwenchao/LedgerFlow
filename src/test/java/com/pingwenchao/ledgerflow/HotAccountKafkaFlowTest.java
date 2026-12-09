@@ -28,11 +28,13 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -44,9 +46,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
 
 /**
- * 10 Redis Lua Atomic Pre-Deduction + Kafka Batched Persistence + Rollback + DLQ Tests.
+ * 13 Redis Lua Atomic Pre-Deduction + Sync Kafka Ack + Poison Isolation + Rollback + DLQ Tests.
  */
 class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
 
@@ -353,6 +356,103 @@ class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
                 records.forEach(r -> payloads.add(r.value()));
                 assertThat(payloads).anyMatch(v -> v != null && v.contains(poisonTxNo));
             });
+        }
+    }
+
+    @Test
+    void test11_depositAfterRedisEvictionDoesNotResetExistingBalanceToZero() {
+        AccountResponse acc = fundedHotWallet(10_000L);
+        // Simulate Redis cache eviction / TTL expiry
+        redisTemplate.delete(RedisBalanceCacheService.balanceKey(acc.id()));
+
+        // Deposit 500 while Redis key is absent -> must NOT create a phantom 500-cent balance!
+        ledgerService.deposit(UUID.randomUUID().toString(), new DepositRequest(acc.id(), 500L, "POST_EVICT"));
+        assertThat(redisTemplate.hasKey(RedisBalanceCacheService.balanceKey(acc.id()))).isFalse();
+
+        // Next micro-charge warms from MySQL (10,500) and deducts 300 -> 10,200
+        MicroChargeResponse resp = microBillingService.chargeMicro(
+                "mch-post-evict-" + UUID.randomUUID(),
+                new MicroChargeRequest(acc.id(), 300L, null));
+        assertThat(resp.remainingCachedBalance()).isEqualTo(10_200L);
+
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(10_200L));
+    }
+
+    @Test
+    void test12_asyncKafkaBrokerFailureSynchronouslyRollsBackRedisAndThrows503() {
+        AccountResponse acc = fundedHotWallet(4_000L);
+        String idem = "mch-async-fail-" + UUID.randomUUID();
+
+        // Exercise the REAL publishToKafka(.get(timeout)) path with an asynchronously failed CompletableFuture
+        KafkaTemplate<String, Object> failingTemplate = new KafkaTemplate<>(kafkaTemplate.getProducerFactory()) {
+            @Override
+            public CompletableFuture<SendResult<String, Object>> send(String topic, String key, Object data) {
+                return CompletableFuture.failedFuture(new TimeoutException("Simulated async broker failure"));
+            }
+        };
+        MicroBillingService serviceWithFailingBroker = new MicroBillingService(
+                redisCache, accountRepository, txRepository, failingTemplate, props, metrics);
+
+        assertThatThrownBy(() -> serviceWithFailingBroker.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 1_500L, null)))
+                .isInstanceOf(UpstreamBrokerException.class);
+
+        // Redis balance must be synchronously restored to 4,000 and idempotency key deleted before returning 503
+        assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id())))
+                .isEqualTo("4000");
+        assertThat(redisTemplate.hasKey(RedisBalanceCacheService.idempotencyKey(acc.id(), idem)))
+                .isFalse();
+    }
+
+    @Test
+    void test13_poisonRecordMixedWithHealthySiblingsOnlyRoutesPoisonToDlqWithoutDroppingSiblings()
+            throws Exception {
+        AccountResponse acc = fundedHotWallet(10_000L);
+        String key = String.valueOf(acc.id());
+
+        String healthyTx1 = LedgerCoreService.generateNo("MCH");
+        String poisonTx = LedgerCoreService.generateNo("POISON");
+        String healthyTx2 = LedgerCoreService.generateNo("MCH");
+
+        MicroChargeEvent ev1 = new MicroChargeEvent(
+                healthyTx1, acc.id(), "sib1-" + UUID.randomUUID(), 200L, "SIB1", Instant.now(), false);
+        MicroChargeEvent bad = new MicroChargeEvent(
+                poisonTx, acc.id(), "sib-bad-" + UUID.randomUUID(), 100L, "BAD", Instant.now(), true);
+        MicroChargeEvent ev2 = new MicroChargeEvent(
+                healthyTx2, acc.id(), "sib2-" + UUID.randomUUID(), 300L, "SIB2", Instant.now(), false);
+
+        // Send [healthy1, poison, healthy2] to the exact same partition
+        kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, ev1).get(5, TimeUnit.SECONDS);
+        kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, bad).get(5, TimeUnit.SECONDS);
+        kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, ev2).get(5, TimeUnit.SECONDS);
+
+        // Both healthy siblings must persist in MySQL (10,000 - 200 - 300 = 9,500)
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(9_500L);
+            assertThat(txRepository.findByTxNo(healthyTx1)).isPresent();
+            assertThat(txRepository.findByTxNo(healthyTx2)).isPresent();
+            assertThat(txRepository.findByTxNo(poisonTx)).isEmpty();
+        });
+
+        // Verify ONLY the poison event landed in DLQ (and neither healthy sibling did)
+        Map<String, Object> consumerProps = Map.of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ConsumerConfig.GROUP_ID_CONFIG, "dlq-isolation-" + UUID.randomUUID(),
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class,
+                ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+
+        try (Consumer<String, String> dlqConsumer =
+                new DefaultKafkaConsumerFactory<String, String>(consumerProps).createConsumer()) {
+            dlqConsumer.subscribe(List.of(props.getKafka().getMicroChargeDlqTopic()));
+            List<String> payloads = new ArrayList<>();
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                ConsumerRecords<String, String> records = dlqConsumer.poll(Duration.ofMillis(500));
+                records.forEach(r -> payloads.add(r.value()));
+                assertThat(payloads).anyMatch(v -> v != null && v.contains(poisonTx));
+            });
+            assertThat(payloads).noneMatch(v -> v != null && (v.contains(healthyTx1) || v.contains(healthyTx2)));
         }
     }
 }

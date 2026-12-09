@@ -2,10 +2,9 @@ package com.pingwenchao.ledgerflow.service;
 
 import com.pingwenchao.ledgerflow.config.LedgerMetrics;
 import com.pingwenchao.ledgerflow.domain.Account;
+import com.pingwenchao.ledgerflow.domain.AccountType;
 import com.pingwenchao.ledgerflow.domain.AnomalyStatus;
 import com.pingwenchao.ledgerflow.domain.BucketType;
-import com.pingwenchao.ledgerflow.domain.EntryDirection;
-import com.pingwenchao.ledgerflow.domain.LedgerEntry;
 import com.pingwenchao.ledgerflow.domain.LedgerTransaction;
 import com.pingwenchao.ledgerflow.domain.ReconciliationAnomaly;
 import com.pingwenchao.ledgerflow.domain.TxType;
@@ -21,12 +20,16 @@ import com.pingwenchao.ledgerflow.repository.ReconciliationAnomalyRepository;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.TreeSet;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class ReconciliationService {
@@ -39,6 +42,14 @@ public class ReconciliationService {
     private final ReconciliationAnomalyRepository anomalyRepository;
     private final RedisBalanceCacheService redisCache;
     private final LedgerMetrics metrics;
+
+    /**
+     * Two-consecutive-run confirmation map (accountId -> observed redis - mysql diff)
+     * so transient in-flight Kafka lag is NEVER falsely treated as cache corruption,
+     * while persistent drift (e.g., process kill -9 between Redis Lua and Kafka send)
+     * is automatically detected and repaired on the second consecutive run.
+     */
+    private final Map<Long, Long> suspectedRedisDrift = new ConcurrentHashMap<>();
 
     public ReconciliationService(
             AccountRepository accountRepository,
@@ -89,8 +100,12 @@ public class ReconciliationService {
 
         if (!savedAnomalies.isEmpty()) {
             metrics.recordReconciliationAnomalies(savedAnomalies.size());
-            log.warn("Reconciliation run {} detected {} balance anomaly(ies)!", runId, savedAnomalies.size());
+            log.warn("Reconciliation run {} detected {} MySQL ledger anomaly(ies)!", runId, savedAnomalies.size());
         }
+
+        // Detect and self-heal persistent Redis-vs-MySQL balance drift (e.g. kill -9 crash
+        // right after pre_deduct.lua before Kafka send, or post-TTL duplicate replay).
+        int redisDriftsRepaired = reconcileRedisHotCacheDrift(runId);
 
         List<AnomalyItem> dtoItems = savedAnomalies.stream()
                 .map(ReconciliationService::toAnomalyItem)
@@ -101,40 +116,88 @@ public class ReconciliationService {
                 globalNetSum,
                 globalBalanced,
                 dtoItems.size(),
+                redisDriftsRepaired,
                 dtoItems,
                 Instant.now());
     }
 
+    private int reconcileRedisHotCacheDrift(String runId) {
+        List<Account> wallets = accountRepository.findByAccountTypeOrderByIdAsc(AccountType.USER_WALLET);
+        int repairedCount = 0;
+
+        for (Account wallet : wallets) {
+            Long accountId = wallet.getId();
+            Optional<Long> cachedOpt = redisCache.getCachedBalance(accountId);
+            if (cachedOpt.isEmpty()) {
+                suspectedRedisDrift.remove(accountId);
+                continue;
+            }
+
+            long cachedBal = cachedOpt.get();
+            long dbBal = wallet.getAvailableBalance();
+            long drift = cachedBal - dbBal;
+
+            if (drift == 0L) {
+                suspectedRedisDrift.remove(accountId);
+                continue;
+            }
+
+            Long prevDrift = suspectedRedisDrift.get(accountId);
+            if (prevDrift != null && prevDrift.longValue() == drift) {
+                // Identical non-zero drift persisted across 2 consecutive reconciliation runs ->
+                // confirmed stuck/orphaned pre-deduction (not active Kafka lag). Authoritatively repair Redis.
+                redisCache.forceSyncBalance(accountId, dbBal);
+                suspectedRedisDrift.remove(accountId);
+                repairedCount++;
+                log.warn(
+                        "Reconciliation run {} repaired persistent Redis drift for account {}: redis={} -> synced to mysql={}",
+                        runId, accountId, cachedBal, dbBal);
+            } else {
+                // First observation or actively changing drift (likely in-flight Kafka batch lag): record & wait
+                suspectedRedisDrift.put(accountId, drift);
+                log.debug(
+                        "Reconciliation run {} observed transient Redis diff for account {}: redis={}, mysql={}, diff={}",
+                        runId, accountId, cachedBal, dbBal, drift);
+            }
+        }
+
+        if (repairedCount > 0) {
+            metrics.recordRedisDriftRepaired(repairedCount);
+        }
+        return repairedCount;
+    }
+
     /**
-     * Compensate an OPEN balance anomaly either by restoring tampered account state to match
-     * the immutable double-entry ledger sum OR by posting an audited ADJUSTMENT double-entry tx.
-     * Here we post an audited ADJUSTMENT double-entry against SYS_CLEARING_CNY when synchronizing
-     * ledger entries, OR align the tampered recorded balance back to the immutable journal truth
-     * while logging an audit transaction!
+     * Compensate an OPEN balance anomaly under a pessimistic row lock with strict Idempotency-Key support.
+     * Restores the tampered accounts table balance back to the immutable append-only ledger_entries truth
+     * while persisting an audited ADJUSTMENT transaction header (without unbalancing ledger_entries).
      */
     @Transactional
     public AnomalyItem compensateAnomaly(Long anomalyId, String idempotencyKey) {
         String idem = LedgerCoreService.normalizeIdempotencyKey(idempotencyKey);
-        ReconciliationAnomaly anomaly = anomalyRepository.findById(anomalyId)
+        ReconciliationAnomaly anomaly = anomalyRepository.findByIdForUpdate(anomalyId)
                 .orElseThrow(() -> new ResourceNotFoundException("Reconciliation anomaly not found: " + anomalyId));
+
+        // Idempotent replay check: same Idempotency-Key returning an already-compensated anomaly succeeds cleanly
+        Optional<LedgerTransaction> existingTx =
+                txRepository.findByAccountIdAndIdempotencyKey(anomaly.getAccountId(), idem);
+        if (existingTx.isPresent()
+                && anomaly.getStatus() == AnomalyStatus.COMPENSATED
+                && existingTx.get().getTxNo().equals(anomaly.getCompensationTx())) {
+            metrics.recordIdempotentHit();
+            return toAnomalyItem(anomaly);
+        }
 
         if (anomaly.getStatus() != AnomalyStatus.OPEN) {
             throw new InvalidStateTransitionException("Anomaly " + anomalyId + " is already " + anomaly.getStatus());
         }
 
-        String clearingNo = LedgerCoreService.clearingAccountNoFor(anomaly.getAccountId());
-        Long clearingId = accountRepository.findIdByAccountNo(clearingNo)
-                .orElseThrow(() -> new IllegalStateException("Missing " + clearingNo));
-
-        TreeSet<Long> ids = new TreeSet<>(List.of(anomaly.getAccountId(), clearingId));
-        List<Account> locked = accountRepository.findAllByIdsForUpdateOrdered(ids);
-        Account target = locked.stream().filter(a -> a.getId().equals(anomaly.getAccountId())).findFirst()
+        List<Account> locked = accountRepository.findAllByIdsForUpdateOrdered(List.of(anomaly.getAccountId()));
+        Account target = locked.stream()
+                .filter(a -> a.getId().equals(anomaly.getAccountId()))
+                .findFirst()
                 .orElseThrow(() -> new ResourceNotFoundException("Account missing: " + anomaly.getAccountId()));
 
-        // Immutable ledger_entries are the mathematical source of truth:
-        // restore tampered recorded balance back to computed ledger sum, OR if diff == 0 mark resolved.
-        // Additionally record an ADJUSTMENT audit transaction record (amount = abs(diff)) so every
-        // administrative correction leaves an immutable audit trail without unbalancing ledger_entries!
         long diff = anomaly.getRecordedBalance() - anomaly.getComputedBalance();
         long absDiff = Math.abs(diff);
 
@@ -158,11 +221,29 @@ public class ReconciliationService {
         anomaly.setCompensationTx(txNo);
         anomalyRepository.saveAndFlush(anomaly);
 
-        if (anomaly.getBucket() == BucketType.AVAILABLE && diff != 0) {
-            redisCache.applyDeltaIfCached(target.getId(), -diff);
-        }
-        metrics.recordTx(TxType.ADJUSTMENT.name());
+        long targetId = target.getId();
+        boolean syncRedis = (anomaly.getBucket() == BucketType.AVAILABLE && diff != 0);
+        long authoritativeAvail = anomaly.getComputedBalance();
+        registerAfterCommit(() -> {
+            if (syncRedis) {
+                redisCache.syncBalanceIfCached(targetId, authoritativeAvail);
+            }
+            metrics.recordTx(TxType.ADJUSTMENT.name());
+        });
         return toAnomalyItem(anomaly);
+    }
+
+    private static void registerAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     public static AnomalyItem toAnomalyItem(ReconciliationAnomaly a) {
