@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -27,6 +28,24 @@ public class GlobalExceptionHandler {
                 .body(Map.of(
                         "error_code", "MISSING_HEADER",
                         "message", "Required header missing: " + ex.getHeaderName(),
+                        "timestamp", Instant.now().toString()));
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<Map<String, Object>> handleMalformedJson(HttpMessageNotReadableException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of(
+                        "error_code", "MALFORMED_JSON",
+                        "message", "Malformed or unreadable JSON request payload",
+                        "timestamp", Instant.now().toString()));
+    }
+
+    @ExceptionHandler(ArithmeticException.class)
+    public ResponseEntity<Map<String, Object>> handleArithmeticOverflow(ArithmeticException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of(
+                        "error_code", "AMOUNT_OVERFLOW",
+                        "message", ex.getMessage() != null ? ex.getMessage() : "Numeric overflow on balance calculation",
                         "timestamp", Instant.now().toString()));
     }
 

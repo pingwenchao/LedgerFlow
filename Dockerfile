@@ -11,6 +11,8 @@ RUN ./mvnw -B clean package -DskipTests
 
 FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
-COPY --from=builder /workspace/target/*.jar app.jar
+RUN addgroup -S ledger && adduser -S -G ledger ledger
+COPY --from=builder --chown=ledger:ledger /workspace/target/*.jar app.jar
+USER ledger
 EXPOSE 8080
-ENTRYPOINT ["java", "-XX:+UseZGC", "-jar", "/app/app.jar"]
+ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]

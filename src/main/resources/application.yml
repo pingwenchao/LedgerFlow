@@ -2,7 +2,7 @@ spring:
   application:
     name: ledgerflow
   datasource:
-    url: ${SPRING_DATASOURCE_URL:jdbc:mysql://localhost:3306/ledgerflow?useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true}
+    url: ${SPRING_DATASOURCE_URL:jdbc:mysql://localhost:3306/ledgerflow?useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true&serverTimezone=UTC}
     username: ${SPRING_DATASOURCE_USERNAME:ledger}
     password: ${SPRING_DATASOURCE_PASSWORD:ledger_dev_pass}
     hikari:
@@ -39,15 +39,20 @@ spring:
         linger.ms: 3
         batch.size: 65536
         max.block.ms: 1500
+        request.timeout.ms: 1000
+        delivery.timeout.ms: 1800
     consumer:
       group-id: ledgerflow-micro-batch
       auto-offset-reset: earliest
       enable-auto-commit: false
       max-poll-records: 100
-      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      key-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
       properties:
+        spring.deserializer.key.delegate.class: org.apache.kafka.common.serialization.StringDeserializer
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
         spring.json.trusted.packages: "com.pingwenchao.ledgerflow.*"
+        spring.json.value.default.type: "com.pingwenchao.ledgerflow.dto.MicroChargeEvent"
 
 server:
   port: 8080

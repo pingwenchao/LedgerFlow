@@ -2,16 +2,16 @@
 -- KEYS[2]: idempotency key, e.g. ledger:idem:{accountId}:{idemKey}
 -- ARGV[1]: charge amount (integer > 0)
 -- ARGV[2]: idempotency TTL in seconds (e.g. 86400)
--- ARGV[3]: tx_no assigned for this micro-charge
--- Return: {code, remaining_balance, existing_or_new_tx_no}
+-- ARGV[3]: encoded idempotency payload "txNo|amount|requestHash"
+-- Return: {code, remaining_balance, existing_or_new_payload}
 --   1  = SUCCESS (deducted)
 --   0  = DUPLICATE (already processed, idempotent hit)
 --  -1  = INSUFFICIENT_FUNDS
 --  -2  = CACHE_MISS (account not warmed in Redis)
 
-local existingTx = redis.call('GET', KEYS[2])
-if existingTx then
-    return {0, tonumber(redis.call('GET', KEYS[1]) or 0), existingTx}
+local existingPayload = redis.call('GET', KEYS[2])
+if existingPayload then
+    return {0, tonumber(redis.call('GET', KEYS[1]) or 0), existingPayload}
 end
 
 local bal = redis.call('GET', KEYS[1])

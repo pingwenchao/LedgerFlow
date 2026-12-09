@@ -24,9 +24,10 @@ public interface HoldRecordRepository extends JpaRepository<HoldRecord, Long> {
     @Query("SELECT h FROM HoldRecord h WHERE h.holdNo = :holdNo")
     Optional<HoldRecord> findByHoldNoForUpdate(@Param("holdNo") String holdNo);
 
-    @Query("SELECT h FROM HoldRecord h WHERE h.status = :status AND h.expiresAt <= :now ORDER BY h.id ASC")
-    List<HoldRecord> findExpiredHolds(
+    @Query("SELECT h FROM HoldRecord h WHERE h.status = :status AND h.expiresAt <= :now AND h.id > :afterId ORDER BY h.id ASC")
+    List<HoldRecord> findExpiredHoldsAfterId(
             @Param("status") HoldStatus status,
             @Param("now") Instant now,
+            @Param("afterId") Long afterId,
             Pageable pageable);
 }

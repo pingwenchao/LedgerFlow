@@ -8,16 +8,5 @@ public record MicroChargeEvent(
         String idempotencyKey,
         long amount,
         String referenceId,
-        Instant occurredAt,
-        boolean simulatePoison) {
-
-    public MicroChargeEvent(
-            String txNo,
-            Long accountId,
-            String idempotencyKey,
-            long amount,
-            String referenceId,
-            Instant occurredAt) {
-        this(txNo, accountId, idempotencyKey, amount, referenceId, occurredAt, false);
-    }
+        Instant occurredAt) {
 }

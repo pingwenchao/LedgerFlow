@@ -3,11 +3,15 @@ package com.pingwenchao.ledgerflow.service;
 import com.pingwenchao.ledgerflow.config.LedgerMetrics;
 import com.pingwenchao.ledgerflow.config.LedgerProperties;
 import com.pingwenchao.ledgerflow.domain.Account;
+import com.pingwenchao.ledgerflow.domain.AccountType;
 import com.pingwenchao.ledgerflow.domain.LedgerTransaction;
+import com.pingwenchao.ledgerflow.domain.TxType;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeResponse;
 import com.pingwenchao.ledgerflow.dto.MicroChargeEvent;
+import com.pingwenchao.ledgerflow.exception.IdempotencyConflictException;
 import com.pingwenchao.ledgerflow.exception.InsufficientFundsException;
+import com.pingwenchao.ledgerflow.exception.InvalidStateTransitionException;
 import com.pingwenchao.ledgerflow.exception.ResourceNotFoundException;
 import com.pingwenchao.ledgerflow.exception.UpstreamBrokerException;
 import com.pingwenchao.ledgerflow.repository.AccountRepository;
@@ -50,82 +54,121 @@ public class MicroBillingService {
 
     public MicroChargeResponse chargeMicro(String idempotencyKey, MicroChargeRequest req) {
         long startNanos = System.nanoTime();
-        LedgerCoreService.validatePositiveAmount(req.amount());
-        String idem = LedgerCoreService.normalizeIdempotencyKey(idempotencyKey);
-        String candidateTxNo = LedgerCoreService.generateNo("MCH");
+        try {
+            LedgerCoreService.validatePositiveAmount(req.amount());
+            String idem = LedgerCoreService.normalizeIdempotencyKey(idempotencyKey);
+            String candidateTxNo = LedgerCoreService.generateNo("MCH");
+            String requestHash = LedgerCoreService.computeRequestHash(
+                    "MICRO_CHARGE", req.accountId(), req.amount(), req.referenceId());
 
-        PreDeductResult result = redisCache.preDeduct(req.accountId(), idem, req.amount(), candidateTxNo);
+            PreDeductResult result = redisCache.preDeduct(
+                    req.accountId(), idem, req.amount(), candidateTxNo, requestHash);
 
-        // Cache miss -> load DB available balance (and check DB idempotency first!), warm Redis, and retry once
-        if (result.code() == RedisBalanceCacheService.CODE_CACHE_MISS) {
-            Account account = accountRepository.findById(req.accountId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Account not found: " + req.accountId()));
+            // Cache miss -> validate active USER_WALLET, check DB idempotency first, warm Redis, and retry once
+            if (result.code() == RedisBalanceCacheService.CODE_CACHE_MISS) {
+                Account account = accountRepository.findById(req.accountId())
+                        .orElseThrow(() -> new ResourceNotFoundException("Account not found: " + req.accountId()));
+                if (account.getAccountType() != AccountType.USER_WALLET) {
+                    throw new InvalidStateTransitionException(
+                            "System account " + req.accountId() + " (" + account.getAccountType()
+                                    + ") cannot be accessed via public billing API");
+                }
+                if (!"ACTIVE".equalsIgnoreCase(account.getStatus())) {
+                    throw new InvalidStateTransitionException("Account " + req.accountId() + " is not ACTIVE");
+                }
 
-            Optional<LedgerTransaction> existingDbTx =
-                    txRepository.findByAccountIdAndIdempotencyKey(req.accountId(), idem);
-            if (existingDbTx.isPresent()) {
-                metrics.recordIdempotentHit();
+                Optional<LedgerTransaction> existingDbTx =
+                        txRepository.findByAccountIdAndIdempotencyKey(req.accountId(), idem);
+                if (existingDbTx.isPresent()) {
+                    LedgerTransaction dbTx = existingDbTx.get();
+                    if (dbTx.getTxType() != TxType.MICRO_CHARGE) {
+                        throw new IdempotencyConflictException(
+                                "Idempotency-Key '" + idem + "' was already used for " + dbTx.getTxType()
+                                        + " and cannot be reused for MICRO_CHARGE");
+                    }
+                    if (dbTx.getRequestHash() != null && !dbTx.getRequestHash().equals(requestHash)) {
+                        throw new IdempotencyConflictException(
+                                "Idempotency-Key '" + idem + "' was already used with a different request payload");
+                    }
+                    metrics.recordIdempotentHit();
+                    redisCache.warmBalanceIfAbsent(account.getId(), account.getAvailableBalance());
+                    return new MicroChargeResponse(
+                            dbTx.getTxNo(),
+                            req.accountId(),
+                            idem,
+                            dbTx.getAmount(),
+                            account.getAvailableBalance(),
+                            "POSTED",
+                            true);
+                }
+
                 redisCache.warmBalanceIfAbsent(account.getId(), account.getAvailableBalance());
+                result = redisCache.preDeduct(req.accountId(), idem, req.amount(), candidateTxNo, requestHash);
+            }
+
+            if (result.code() == RedisBalanceCacheService.CODE_DUPLICATE) {
+                if (result.storedHash() != null && !result.storedHash().isEmpty()
+                        && !result.storedHash().equals(requestHash)) {
+                    throw new IdempotencyConflictException(
+                            "Idempotency-Key '" + idem + "' was already used with a different request payload");
+                }
+                metrics.recordIdempotentHit();
                 return new MicroChargeResponse(
-                        existingDbTx.get().getTxNo(),
+                        result.txNo(),
                         req.accountId(),
                         idem,
-                        existingDbTx.get().getAmount(),
-                        account.getAvailableBalance(),
-                        "POSTED",
+                        result.storedAmount(),
+                        result.remainingBalance(),
+                        "ACCEPTED",
                         true);
             }
 
-            redisCache.warmBalanceIfAbsent(account.getId(), account.getAvailableBalance());
-            result = redisCache.preDeduct(req.accountId(), idem, req.amount(), candidateTxNo);
-        }
+            if (result.code() == RedisBalanceCacheService.CODE_INSUFFICIENT) {
+                metrics.recordInsufficientFunds();
+                throw new InsufficientFundsException(
+                        "Insufficient cached balance: " + result.remainingBalance() + " < " + req.amount());
+            }
 
-        if (result.code() == RedisBalanceCacheService.CODE_DUPLICATE) {
-            metrics.recordIdempotentHit();
-            return new MicroChargeResponse(
+            if (result.code() != RedisBalanceCacheService.CODE_SUCCESS) {
+                throw new UpstreamBrokerException(
+                        "Balance cache state transient miss (code=" + result.code()
+                                + "); safe to retry with same Idempotency-Key");
+            }
+
+            // Publish asynchronously-batched persistence event to Kafka with bounded broker ack guarantee;
+            // on failure, immediately execute compensating Lua rollback so 0 funds are lost!
+            MicroChargeEvent event = new MicroChargeEvent(
                     result.txNo(),
                     req.accountId(),
                     idem,
                     req.amount(),
-                    result.remainingBalance(),
-                    "ACCEPTED",
-                    true);
-        }
+                    req.referenceId(),
+                    Instant.now());
 
-        if (result.code() == RedisBalanceCacheService.CODE_INSUFFICIENT) {
-            metrics.recordInsufficientFunds();
-            throw new InsufficientFundsException(
-                    "Insufficient cached balance: " + result.remainingBalance() + " < " + req.amount());
-        }
-
-        // Publish asynchronously-batched persistence event to Kafka with 2s broker ack guarantee;
-        // on failure, immediately execute compensating Lua rollback so 0 funds are lost!
-        MicroChargeEvent event = new MicroChargeEvent(
-                result.txNo(),
-                req.accountId(),
-                idem,
-                req.amount(),
-                req.referenceId(),
-                Instant.now());
-
-        try {
-            publishToKafka(event);
-            metrics.recordMicroChargeSuccess(System.nanoTime() - startNanos);
-            return new MicroChargeResponse(
-                    result.txNo(),
-                    req.accountId(),
-                    idem,
-                    req.amount(),
-                    result.remainingBalance(),
-                    "ACCEPTED",
-                    false);
-        } catch (Exception ex) {
-            log.error("Kafka publish failed for tx {}; rolling back Redis pre-deduction: {}",
-                    result.txNo(), ex.getMessage());
-            redisCache.rollbackPreDeduct(req.accountId(), idem, req.amount(), result.txNo());
-            metrics.recordMicroChargeRollback();
-            throw new UpstreamBrokerException(
-                    "Billing event broker temporarily unavailable; balance restored, safe to retry with same Idempotency-Key");
+            try {
+                publishToKafka(event);
+                metrics.recordMicroChargeSuccess();
+                return new MicroChargeResponse(
+                        result.txNo(),
+                        req.accountId(),
+                        idem,
+                        req.amount(),
+                        result.remainingBalance(),
+                        "ACCEPTED",
+                        false);
+            } catch (Exception ex) {
+                if (ex instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                log.error("Kafka publish failed for tx {}; rolling back Redis pre-deduction: {}",
+                        result.txNo(), ex.getMessage());
+                redisCache.rollbackPreDeduct(req.accountId(), idem, req.amount(), result.txNo(), requestHash);
+                metrics.recordMicroChargeRollback();
+                throw new UpstreamBrokerException(
+                        "Billing event broker temporarily unavailable; balance restored, safe to retry with same Idempotency-Key");
+            }
+        } finally {
+            metrics.recordMicroChargeLatency(System.nanoTime() - startNanos);
         }
     }
 

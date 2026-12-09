@@ -2,10 +2,10 @@
 -- KEYS[1]: balance key, e.g. ledger:bal:{accountId}
 -- KEYS[2]: idempotency key, e.g. ledger:idem:{accountId}:{idemKey}
 -- ARGV[1]: charge amount to refund (integer > 0)
--- ARGV[2]: expected tx_no (only rollback if we own this idempotency key!)
+-- ARGV[2]: expected idempotency payload "txNo|amount|requestHash" (only rollback if we own this key!)
 
-local existingTx = redis.call('GET', KEYS[2])
-if existingTx == ARGV[2] then
+local existingPayload = redis.call('GET', KEYS[2])
+if existingPayload == ARGV[2] then
     redis.call('DEL', KEYS[2])
     if redis.call('EXISTS', KEYS[1]) == 1 then
         local restored = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))

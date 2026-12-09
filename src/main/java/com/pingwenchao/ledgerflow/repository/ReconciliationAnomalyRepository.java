@@ -1,6 +1,7 @@
 package com.pingwenchao.ledgerflow.repository;
 
 import com.pingwenchao.ledgerflow.domain.AnomalyStatus;
+import com.pingwenchao.ledgerflow.domain.BucketType;
 import com.pingwenchao.ledgerflow.domain.ReconciliationAnomaly;
 import jakarta.persistence.LockModeType;
 import java.util.List;
@@ -15,6 +16,9 @@ public interface ReconciliationAnomalyRepository extends JpaRepository<Reconcili
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT a FROM ReconciliationAnomaly a WHERE a.id = :id")
     Optional<ReconciliationAnomaly> findByIdForUpdate(@Param("id") Long id);
+
+    Optional<ReconciliationAnomaly> findFirstByAccountIdAndBucketAndStatus(
+            Long accountId, BucketType bucket, AnomalyStatus status);
 
     List<ReconciliationAnomaly> findByRunIdOrderByIdAsc(String runId);
 

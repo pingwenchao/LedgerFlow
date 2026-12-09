@@ -1,6 +1,7 @@
 package com.pingwenchao.ledgerflow;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.pingwenchao.ledgerflow.controller.LedgerController;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.AccountResponse;
@@ -10,9 +11,15 @@ import com.pingwenchao.ledgerflow.dto.ApiDtos.CreateHoldRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.DepositRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.DirectChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.HoldResponse;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeRequest;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeResponse;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.RefundRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.TransactionResponse;
+import com.pingwenchao.ledgerflow.exception.IdempotencyConflictException;
 import com.pingwenchao.ledgerflow.service.LedgerCoreService;
+import com.pingwenchao.ledgerflow.service.MicroBillingService;
+import com.pingwenchao.ledgerflow.service.RedisBalanceCacheService;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -23,9 +30,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -33,12 +42,18 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
 /**
- * 10 Global Idempotency & 50-Thread Same-Key Race Integration Tests.
+ * 13 Global Idempotency, Conflict Fingerprinting & 50-Thread Same-Key Race Integration Tests.
  */
 class IdempotencyIntegrationTest extends AbstractIntegrationTest {
 
     @Autowired
     private LedgerCoreService ledgerService;
+
+    @Autowired
+    private MicroBillingService microBillingService;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     @Autowired
     private TestRestTemplate restTemplate;
@@ -246,5 +261,73 @@ class IdempotencyIntegrationTest extends AbstractIntegrationTest {
                 new HttpEntity<>(new DepositRequest(acc.id(), 1_000L, null), blankHeaders),
                 String.class);
         assertThat(blankResp.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void test11_sameIdempotencyKeyWithDifferentAmountThrows409Conflict() {
+        AccountResponse acc = newWallet();
+        String key = "idem-conflict-amt-" + UUID.randomUUID();
+
+        ledgerService.deposit(key, new DepositRequest(acc.id(), 10_000L, "REF_A"));
+
+        assertThatThrownBy(() -> ledgerService.deposit(key, new DepositRequest(acc.id(), 50_000L, "REF_A")))
+                .isInstanceOf(IdempotencyConflictException.class)
+                .satisfies(ex -> assertThat(((IdempotencyConflictException) ex).getStatus())
+                        .isEqualTo(HttpStatus.CONFLICT));
+        assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(10_000L);
+    }
+
+    @Test
+    void test12_sameIdempotencyKeyReusedAcrossDifferentEndpointsThrows409ConflictNot500() {
+        AccountResponse acc = newWallet();
+        String key = "idem-cross-ep-" + UUID.randomUUID();
+
+        ledgerService.deposit(key, new DepositRequest(acc.id(), 20_000L, "DEP"));
+
+        assertThatThrownBy(() -> ledgerService.createHold(
+                key, new CreateHoldRequest(acc.id(), 5_000L, 600L, "HLD")))
+                .isInstanceOf(IdempotencyConflictException.class);
+        assertThatThrownBy(() -> ledgerService.directCharge(
+                key, new DirectChargeRequest(acc.id(), 5_000L, "CHG")))
+                .isInstanceOf(IdempotencyConflictException.class);
+    }
+
+    @Test
+    void test13_microChargeIdempotencyConflictThrows409AndValidReplayReturnsOriginalAmount() {
+        AccountResponse acc = newWallet();
+        ledgerService.deposit(UUID.randomUUID().toString(), new DepositRequest(acc.id(), 10_000L, null));
+        String key = "idem-mch-hash-" + UUID.randomUUID();
+
+        MicroChargeResponse first = microBillingService.chargeMicro(
+                key, new MicroChargeRequest(acc.id(), 450L, "CALL_1"));
+        assertThat(first.amount()).isEqualTo(450L);
+        assertThat(first.idempotentReplay()).isFalse();
+
+        // Same key with DIFFERENT amount must fail with 409 Conflict (not silently return fake amount!)
+        assertThatThrownBy(() -> microBillingService.chargeMicro(
+                key, new MicroChargeRequest(acc.id(), 9_000L, "CALL_1")))
+                .isInstanceOf(IdempotencyConflictException.class);
+
+        // Same key with IDENTICAL payload replays cleanly with original charged amount
+        MicroChargeResponse replay = microBillingService.chargeMicro(
+                key, new MicroChargeRequest(acc.id(), 450L, "CALL_1"));
+        assertThat(replay.idempotentReplay()).isTrue();
+        assertThat(replay.txNo()).isEqualTo(first.txNo());
+        assertThat(replay.amount()).isEqualTo(450L);
+
+        // Wait for Kafka persistence, evict Redis, and verify MySQL fallback ALSO rejects mismatched amount with 409
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(9_550L));
+        redisTemplate.delete(List.of(
+                RedisBalanceCacheService.balanceKey(acc.id()),
+                RedisBalanceCacheService.idempotencyKey(acc.id(), key)));
+
+        assertThatThrownBy(() -> microBillingService.chargeMicro(
+                key, new MicroChargeRequest(acc.id(), 9_000L, "CALL_1")))
+                .isInstanceOf(IdempotencyConflictException.class);
+        MicroChargeResponse dbReplay = microBillingService.chargeMicro(
+                key, new MicroChargeRequest(acc.id(), 450L, "CALL_1"));
+        assertThat(dbReplay.idempotentReplay()).isTrue();
+        assertThat(dbReplay.amount()).isEqualTo(450L);
     }
 }

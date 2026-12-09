@@ -38,7 +38,7 @@ public abstract class AbstractIntegrationTest {
     @DynamicPropertySource
     static void registerDynamicProperties(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", () ->
-                MYSQL.getJdbcUrl() + "?useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true");
+                MYSQL.getJdbcUrl() + "?useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true&serverTimezone=UTC");
         registry.add("spring.datasource.username", MYSQL::getUsername);
         registry.add("spring.datasource.password", MYSQL::getPassword);
         registry.add("spring.data.redis.host", REDIS::getHost);

@@ -13,6 +13,7 @@ import com.pingwenchao.ledgerflow.domain.HoldStatus;
 import com.pingwenchao.ledgerflow.domain.LedgerEntry;
 import com.pingwenchao.ledgerflow.domain.LedgerTransaction;
 import com.pingwenchao.ledgerflow.domain.TxType;
+import com.pingwenchao.ledgerflow.dto.ApiDtos;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.AccountResponse;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.CaptureHoldRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.CreateAccountRequest;
@@ -22,6 +23,7 @@ import com.pingwenchao.ledgerflow.dto.ApiDtos.DirectChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.HoldResponse;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.RefundRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.TransactionResponse;
+import com.pingwenchao.ledgerflow.exception.IdempotencyConflictException;
 import com.pingwenchao.ledgerflow.exception.InsufficientFundsException;
 import com.pingwenchao.ledgerflow.exception.InvalidStateTransitionException;
 import com.pingwenchao.ledgerflow.exception.LedgerException;
@@ -30,17 +32,22 @@ import com.pingwenchao.ledgerflow.repository.AccountRepository;
 import com.pingwenchao.ledgerflow.repository.HoldRecordRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerEntryRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerTransactionRepository;
+import com.pingwenchao.ledgerflow.service.RedisBalanceCacheService.ReserveResult;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -101,20 +108,62 @@ public class LedgerCoreService {
 
     public AccountResponse createAccount(CreateAccountRequest req) {
         validateNotBlank(req.accountNo(), "accountNo");
-        Account created = requiresNewTx.execute(status -> {
-            Optional<Account> existing = accountRepository.findByAccountNo(req.accountNo().trim());
-            if (existing.isPresent()) {
-                return existing.get();
-            }
-            Account account = new Account(
-                    req.accountNo().trim(),
-                    req.tenantId().trim(),
-                    AccountType.USER_WALLET,
-                    req.currency());
-            return accountRepository.saveAndFlush(account);
-        });
-        redisCache.initAccountBalance(created.getId(), created.getAvailableBalance());
+        validateNotBlank(req.tenantId(), "tenantId");
+        String trimmedAccountNo = req.accountNo().trim();
+        String trimmedTenantId = req.tenantId().trim();
+        if (trimmedAccountNo.length() > 64) {
+            throw new IllegalArgumentException("accountNo must not exceed 64 characters");
+        }
+        if (trimmedTenantId.length() > 64) {
+            throw new IllegalArgumentException("tenantId must not exceed 64 characters");
+        }
+        String normalizedCurrency = (req.currency() == null || req.currency().isBlank())
+                ? "CNY"
+                : req.currency().trim().toUpperCase(Locale.ROOT);
+        if (!"CNY".equals(normalizedCurrency)) {
+            throw new IllegalArgumentException(
+                    "Unsupported currency '" + req.currency() + "'; LedgerFlow currently supports only CNY");
+        }
+
+        Account created;
+        try {
+            created = requiresNewTx.execute(status -> {
+                Optional<Account> existing = accountRepository.findByAccountNo(trimmedAccountNo);
+                if (existing.isPresent()) {
+                    verifySameTenant(existing.get(), trimmedTenantId);
+                    return existing.get();
+                }
+                Account account = new Account(
+                        trimmedAccountNo,
+                        trimmedTenantId,
+                        AccountType.USER_WALLET,
+                        normalizedCurrency);
+                return accountRepository.saveAndFlush(account);
+            });
+        } catch (DataIntegrityViolationException dupEx) {
+            Account existing = accountRepository.findByAccountNo(trimmedAccountNo)
+                    .orElseThrow(() -> dupEx);
+            verifySameTenant(existing, trimmedTenantId);
+            created = existing;
+        }
+
+        try {
+            redisCache.initAccountBalance(created.getId(), created.getAvailableBalance());
+        } catch (Exception ex) {
+            log.warn("Post-commit Redis initAccountBalance failed for account {}: {}",
+                    created.getId(), ex.getMessage());
+            metrics.recordRedisSyncError();
+        }
         return toAccountResponse(created);
+    }
+
+    private static void verifySameTenant(Account existing, String requestedTenantId) {
+        if (!existing.getTenantId().equals(requestedTenantId)) {
+            throw new LedgerException(
+                    HttpStatus.CONFLICT,
+                    "ACCOUNT_NO_CONFLICT",
+                    "Account number '" + existing.getAccountNo() + "' already belongs to another tenant");
+        }
     }
 
     public AccountResponse getAccount(Long accountId) {
@@ -126,22 +175,29 @@ public class LedgerCoreService {
     public TransactionResponse deposit(String idempotencyKey, DepositRequest req) {
         validatePositiveAmount(req.amount());
         String idem = normalizeIdempotencyKey(idempotencyKey);
+        String requestHash = computeRequestHash("DEPOSIT", req.accountId(), req.amount(), req.referenceId());
+
         return executeWithCasAndIdempotency(
                 req.accountId(),
                 idem,
+                TxType.DEPOSIT,
+                requestHash,
                 TransactionResponse.class,
                 () -> {
                     Account user = loadActiveAccount(req.accountId());
                     Account clearing = loadSystemAccount(clearingAccountNoFor(user.getId()));
 
-                    clearing.setAvailableBalance(clearing.getAvailableBalance() - req.amount());
-                    user.setAvailableBalance(user.getAvailableBalance() + req.amount());
+                    clearing.setAvailableBalance(Math.subtractExact(clearing.getAvailableBalance(), req.amount()));
+                    user.setAvailableBalance(Math.addExact(user.getAvailableBalance(), req.amount()));
+                    // Strict id ASC lock order: clearing (1..16) before user (>32)
                     accountRepository.saveAndFlush(clearing);
                     accountRepository.saveAndFlush(user);
 
                     String txNo = generateNo("TX");
-                    LedgerTransaction tx = txRepository.saveAndFlush(new LedgerTransaction(
-                            txNo, user.getId(), idem, TxType.DEPOSIT, req.amount(), req.referenceId()));
+                    LedgerTransaction tx = new LedgerTransaction(
+                            txNo, user.getId(), idem, TxType.DEPOSIT, req.amount(), req.referenceId());
+                    tx.setRequestHash(requestHash);
+                    tx = txRepository.saveAndFlush(tx);
 
                     // Double-entry: DEBIT SYSTEM_CLEARING (-X), CREDIT USER_WALLET (+X)
                     entryRepository.saveAll(List.of(
@@ -167,7 +223,7 @@ public class LedgerCoreService {
 
                     long userId = user.getId();
                     registerAfterCommit(() -> {
-                        redisCache.applyDeltaIfCached(userId, req.amount());
+                        safeApplyDeltaIfCached(userId, req.amount());
                         metrics.recordTx(TxType.DEPOSIT.name());
                     });
                     return resp;
@@ -177,9 +233,13 @@ public class LedgerCoreService {
     public TransactionResponse directCharge(String idempotencyKey, DirectChargeRequest req) {
         validatePositiveAmount(req.amount());
         String idem = normalizeIdempotencyKey(idempotencyKey);
+        String requestHash = computeRequestHash("DIRECT_CHARGE", req.accountId(), req.amount(), req.referenceId());
+
         return executeWithCasAndIdempotency(
                 req.accountId(),
                 idem,
+                TxType.CAPTURE,
+                requestHash,
                 TransactionResponse.class,
                 () -> {
                     Account user = loadActiveAccount(req.accountId());
@@ -190,14 +250,17 @@ public class LedgerCoreService {
                     }
                     Account revenue = loadSystemAccount(revenueAccountNoFor(user.getId()));
 
-                    user.setAvailableBalance(user.getAvailableBalance() - req.amount());
-                    revenue.setAvailableBalance(revenue.getAvailableBalance() + req.amount());
-                    accountRepository.saveAndFlush(user);
+                    revenue.setAvailableBalance(Math.addExact(revenue.getAvailableBalance(), req.amount()));
+                    user.setAvailableBalance(Math.subtractExact(user.getAvailableBalance(), req.amount()));
+                    // Strict id ASC lock order: revenue (17..32) BEFORE user (>32) to eliminate AB-BA deadlocks
                     accountRepository.saveAndFlush(revenue);
+                    accountRepository.saveAndFlush(user);
 
                     String txNo = generateNo("TX");
-                    LedgerTransaction tx = txRepository.saveAndFlush(new LedgerTransaction(
-                            txNo, user.getId(), idem, TxType.CAPTURE, req.amount(), req.referenceId()));
+                    LedgerTransaction tx = new LedgerTransaction(
+                            txNo, user.getId(), idem, TxType.CAPTURE, req.amount(), req.referenceId());
+                    tx.setRequestHash(requestHash);
+                    tx = txRepository.saveAndFlush(tx);
 
                     // Double-entry: DEBIT USER_WALLET (-X), CREDIT PLATFORM_REVENUE (+X)
                     entryRepository.saveAll(List.of(
@@ -220,12 +283,12 @@ public class LedgerCoreService {
                             tx.getCreatedAt());
                     tx.setResponseSnapshot(toJson(resp));
                     txRepository.saveAndFlush(tx);
+                    entryRepository.flush();
 
+                    // Atomic cross-path reservation AFTER all MySQL constraints/CAS/idempotency locks succeed
+                    // and BEFORE COMMIT: blocks double-spend against in-flight Path B Kafka deductions!
                     long userId = user.getId();
-                    registerAfterCommit(() -> {
-                        redisCache.applyDeltaIfCached(userId, -req.amount());
-                        metrics.recordTx(TxType.CAPTURE.name());
-                    });
+                    reserveRedisAndRegisterSync(userId, req.amount(), TxType.CAPTURE.name());
                     return resp;
                 });
     }
@@ -233,13 +296,22 @@ public class LedgerCoreService {
     public HoldResponse createHold(String idempotencyKey, CreateHoldRequest req) {
         validatePositiveAmount(req.amount());
         String idem = normalizeIdempotencyKey(idempotencyKey);
-        long ttl = (req.ttlSeconds() != null && req.ttlSeconds() > 0)
-                ? req.ttlSeconds()
-                : props.getHoldDefaultTtlSeconds();
+        long ttl;
+        if (req.ttlSeconds() == null) {
+            ttl = props.getHoldDefaultTtlSeconds();
+        } else if (req.ttlSeconds() < 1L || req.ttlSeconds() > ApiDtos.MAX_HOLD_TTL_SECONDS) {
+            throw new IllegalArgumentException(
+                    "ttlSeconds must be between 1 and " + ApiDtos.MAX_HOLD_TTL_SECONDS + " seconds");
+        } else {
+            ttl = req.ttlSeconds();
+        }
+        String requestHash = computeRequestHash("HOLD", req.accountId(), req.amount(), req.referenceId());
 
         return executeWithCasAndIdempotency(
                 req.accountId(),
                 idem,
+                TxType.HOLD,
+                requestHash,
                 HoldResponse.class,
                 () -> {
                     Account user = loadActiveAccount(req.accountId());
@@ -249,8 +321,8 @@ public class LedgerCoreService {
                                 "Insufficient available balance for hold: " + user.getAvailableBalance());
                     }
 
-                    user.setAvailableBalance(user.getAvailableBalance() - req.amount());
-                    user.setFrozenBalance(user.getFrozenBalance() + req.amount());
+                    user.setAvailableBalance(Math.subtractExact(user.getAvailableBalance(), req.amount()));
+                    user.setFrozenBalance(Math.addExact(user.getFrozenBalance(), req.amount()));
                     accountRepository.saveAndFlush(user);
 
                     String holdNo = generateNo("HLD");
@@ -259,8 +331,10 @@ public class LedgerCoreService {
                             new HoldRecord(holdNo, user.getId(), req.amount(), expiresAt));
 
                     String txNo = generateNo("TX");
-                    LedgerTransaction tx = txRepository.saveAndFlush(new LedgerTransaction(
-                            txNo, user.getId(), idem, TxType.HOLD, req.amount(), holdNo));
+                    LedgerTransaction tx = new LedgerTransaction(
+                            txNo, user.getId(), idem, TxType.HOLD, req.amount(), holdNo);
+                    tx.setRequestHash(requestHash);
+                    tx = txRepository.saveAndFlush(tx);
 
                     // Double-entry internal bucket shift: DEBIT AVAILABLE (-X), CREDIT FROZEN (+X)
                     entryRepository.saveAll(List.of(
@@ -283,12 +357,10 @@ public class LedgerCoreService {
                             false);
                     tx.setResponseSnapshot(toJson(resp));
                     txRepository.saveAndFlush(tx);
+                    entryRepository.flush();
 
                     long userId = user.getId();
-                    registerAfterCommit(() -> {
-                        redisCache.applyDeltaIfCached(userId, -req.amount());
-                        metrics.recordTx(TxType.HOLD.name());
-                    });
+                    reserveRedisAndRegisterSync(userId, req.amount(), TxType.HOLD.name());
                     return resp;
                 });
     }
@@ -299,10 +371,13 @@ public class LedgerCoreService {
 
         HoldRecord lookup = holdRepository.findByHoldNo(holdNo)
                 .orElseThrow(() -> new ResourceNotFoundException("Hold not found: " + holdNo));
+        String requestHash = computeRequestHash("CAPTURE_HOLD", lookup.getAccountId(), req.captureAmount(), holdNo);
 
         return executeWithCasAndIdempotency(
                 lookup.getAccountId(),
                 idem,
+                TxType.CAPTURE,
+                requestHash,
                 HoldResponse.class,
                 () -> {
                     // Lock the hold row first (current read) so the ACTIVE check and the
@@ -313,6 +388,10 @@ public class LedgerCoreService {
                         throw new InvalidStateTransitionException(
                                 "Hold " + holdNo + " cannot be captured from status " + hold.getStatus());
                     }
+                    if (!hold.getExpiresAt().isAfter(Instant.now())) {
+                        throw new InvalidStateTransitionException(
+                                "Hold " + holdNo + " expired at " + hold.getExpiresAt() + " and cannot be captured");
+                    }
                     long original = hold.getOriginalAmount();
                     long captureAmt = req.captureAmount();
                     if (captureAmt > original) {
@@ -321,7 +400,7 @@ public class LedgerCoreService {
                                 "CAPTURE_EXCEEDS_HOLD",
                                 "Capture amount " + captureAmt + " exceeds frozen hold amount " + original);
                     }
-                    long surplusRefund = original - captureAmt;
+                    long surplusRefund = Math.subtractExact(original, captureAmt);
 
                     Account user = loadActiveAccount(hold.getAccountId());
                     if (user.getFrozenBalance() < original) {
@@ -329,23 +408,26 @@ public class LedgerCoreService {
                     }
                     Account revenue = loadSystemAccount(revenueAccountNoFor(user.getId()));
 
-                    user.setFrozenBalance(user.getFrozenBalance() - original);
+                    revenue.setAvailableBalance(Math.addExact(revenue.getAvailableBalance(), captureAmt));
+                    user.setFrozenBalance(Math.subtractExact(user.getFrozenBalance(), original));
                     if (surplusRefund > 0) {
-                        user.setAvailableBalance(user.getAvailableBalance() + surplusRefund);
+                        user.setAvailableBalance(Math.addExact(user.getAvailableBalance(), surplusRefund));
                     }
-                    revenue.setAvailableBalance(revenue.getAvailableBalance() + captureAmt);
 
                     hold.setCapturedAmount(captureAmt);
                     hold.setReleasedAmount(surplusRefund);
                     hold.setStatus(HoldStatus.CAPTURED);
 
-                    accountRepository.saveAndFlush(user);
+                    // Strict id ASC lock order: revenue (17..32) BEFORE user (>32)
                     accountRepository.saveAndFlush(revenue);
+                    accountRepository.saveAndFlush(user);
                     holdRepository.saveAndFlush(hold);
 
                     String txNo = generateNo("TX");
-                    LedgerTransaction tx = txRepository.saveAndFlush(new LedgerTransaction(
-                            txNo, user.getId(), idem, TxType.CAPTURE, captureAmt, holdNo));
+                    LedgerTransaction tx = new LedgerTransaction(
+                            txNo, user.getId(), idem, TxType.CAPTURE, captureAmt, holdNo);
+                    tx.setRequestHash(requestHash);
+                    tx = txRepository.saveAndFlush(tx);
 
                     // Double-entry: DEBIT USER FROZEN (-X), CREDIT PLATFORM_REVENUE (+Y),
                     // and if (X - Y > 0) CREDIT USER AVAILABLE +(X - Y)
@@ -383,7 +465,7 @@ public class LedgerCoreService {
                     long userId = user.getId();
                     registerAfterCommit(() -> {
                         if (surplusRefund > 0) {
-                            redisCache.applyDeltaIfCached(userId, surplusRefund);
+                            safeApplyDeltaIfCached(userId, surplusRefund);
                         }
                         metrics.recordTx(TxType.CAPTURE.name());
                     });
@@ -399,10 +481,13 @@ public class LedgerCoreService {
         String idem = normalizeIdempotencyKey(idempotencyKey);
         HoldRecord lookup = holdRepository.findByHoldNo(holdNo)
                 .orElseThrow(() -> new ResourceNotFoundException("Hold not found: " + holdNo));
+        String requestHash = computeRequestHash("RELEASE_HOLD", lookup.getAccountId(), 0L, holdNo);
 
         return executeWithCasAndIdempotency(
                 lookup.getAccountId(),
                 idem,
+                TxType.RELEASE,
+                requestHash,
                 HoldResponse.class,
                 () -> {
                     // Lock the hold row first (current read) so the ACTIVE check and the
@@ -415,9 +500,12 @@ public class LedgerCoreService {
                     }
                     long original = hold.getOriginalAmount();
                     Account user = loadActiveAccount(hold.getAccountId());
+                    if (user.getFrozenBalance() < original) {
+                        throw new InvalidStateTransitionException("Corrupted frozen balance on account " + user.getId());
+                    }
 
-                    user.setFrozenBalance(user.getFrozenBalance() - original);
-                    user.setAvailableBalance(user.getAvailableBalance() + original);
+                    user.setFrozenBalance(Math.subtractExact(user.getFrozenBalance(), original));
+                    user.setAvailableBalance(Math.addExact(user.getAvailableBalance(), original));
                     hold.setReleasedAmount(original);
                     hold.setStatus(targetStatus);
 
@@ -425,8 +513,10 @@ public class LedgerCoreService {
                     holdRepository.saveAndFlush(hold);
 
                     String txNo = generateNo("TX");
-                    LedgerTransaction tx = txRepository.saveAndFlush(new LedgerTransaction(
-                            txNo, user.getId(), idem, TxType.RELEASE, original, holdNo));
+                    LedgerTransaction tx = new LedgerTransaction(
+                            txNo, user.getId(), idem, TxType.RELEASE, original, holdNo);
+                    tx.setRequestHash(requestHash);
+                    tx = txRepository.saveAndFlush(tx);
 
                     // Double-entry: DEBIT USER FROZEN (-X), CREDIT USER AVAILABLE (+X)
                     entryRepository.saveAll(List.of(
@@ -452,7 +542,7 @@ public class LedgerCoreService {
 
                     long userId = user.getId();
                     registerAfterCommit(() -> {
-                        redisCache.applyDeltaIfCached(userId, original);
+                        safeApplyDeltaIfCached(userId, original);
                         metrics.recordTx(TxType.RELEASE.name());
                     });
                     return resp;
@@ -462,23 +552,29 @@ public class LedgerCoreService {
     public TransactionResponse refund(String idempotencyKey, RefundRequest req) {
         validatePositiveAmount(req.refundAmount());
         String idem = normalizeIdempotencyKey(idempotencyKey);
+        validateNotBlank(req.originalTxNo(), "originalTxNo");
+        String trimmedOrigTxNo = req.originalTxNo().trim();
 
-        LedgerTransaction originalLookup = txRepository.findByTxNo(req.originalTxNo().trim())
+        LedgerTransaction originalLookup = txRepository.findByTxNo(trimmedOrigTxNo)
                 .orElseThrow(() -> new ResourceNotFoundException("Original transaction not found: " + req.originalTxNo()));
+        String requestHash = computeRequestHash(
+                "REFUND", originalLookup.getAccountId(), req.refundAmount(), trimmedOrigTxNo);
 
         return executeWithCasAndIdempotency(
                 originalLookup.getAccountId(),
                 idem,
+                TxType.REFUND,
+                requestHash,
                 TransactionResponse.class,
                 () -> {
-                    LedgerTransaction orig = txRepository.findByTxNoForUpdate(req.originalTxNo().trim())
+                    LedgerTransaction orig = txRepository.findByTxNoForUpdate(trimmedOrigTxNo)
                             .orElseThrow(() -> new ResourceNotFoundException(
                                     "Original transaction not found: " + req.originalTxNo()));
                     if (orig.getTxType() != TxType.CAPTURE && orig.getTxType() != TxType.MICRO_CHARGE) {
                         throw new InvalidStateTransitionException(
                                 "Only CAPTURE or MICRO_CHARGE transactions can be refunded; got " + orig.getTxType());
                     }
-                    long refundable = orig.getAmount() - orig.getRefundedAmount();
+                    long refundable = Math.subtractExact(orig.getAmount(), orig.getRefundedAmount());
                     if (req.refundAmount() > refundable) {
                         throw new InvalidStateTransitionException(
                                 "Refund amount " + req.refundAmount() + " exceeds refundable remainder " + refundable);
@@ -490,20 +586,23 @@ public class LedgerCoreService {
                         throw new InsufficientFundsException("Platform revenue balance insufficient for refund");
                     }
 
-                    revenue.setAvailableBalance(revenue.getAvailableBalance() - req.refundAmount());
-                    user.setAvailableBalance(user.getAvailableBalance() + req.refundAmount());
-                    orig.setRefundedAmount(orig.getRefundedAmount() + req.refundAmount());
+                    revenue.setAvailableBalance(Math.subtractExact(revenue.getAvailableBalance(), req.refundAmount()));
+                    user.setAvailableBalance(Math.addExact(user.getAvailableBalance(), req.refundAmount()));
+                    orig.setRefundedAmount(Math.addExact(orig.getRefundedAmount(), req.refundAmount()));
                     if (orig.getRefundedAmount() >= orig.getAmount()) {
                         orig.setStatus("REVERSED");
                     }
 
+                    // Strict id ASC lock order: revenue (17..32) BEFORE user (>32)
                     accountRepository.saveAndFlush(revenue);
                     accountRepository.saveAndFlush(user);
                     txRepository.saveAndFlush(orig);
 
                     String txNo = generateNo("TX");
-                    LedgerTransaction refundTx = txRepository.saveAndFlush(new LedgerTransaction(
-                            txNo, user.getId(), idem, TxType.REFUND, req.refundAmount(), orig.getTxNo()));
+                    LedgerTransaction refundTx = new LedgerTransaction(
+                            txNo, user.getId(), idem, TxType.REFUND, req.refundAmount(), orig.getTxNo());
+                    refundTx.setRequestHash(requestHash);
+                    refundTx = txRepository.saveAndFlush(refundTx);
 
                     // Double-entry append-only reversal: DEBIT PLATFORM_REVENUE (-Z), CREDIT USER_WALLET (+Z)
                     entryRepository.saveAll(List.of(
@@ -529,7 +628,7 @@ public class LedgerCoreService {
 
                     long userId = user.getId();
                     registerAfterCommit(() -> {
-                        redisCache.applyDeltaIfCached(userId, req.refundAmount());
+                        safeApplyDeltaIfCached(userId, req.refundAmount());
                         metrics.recordTx(TxType.REFUND.name());
                     });
                     return resp;
@@ -537,65 +636,126 @@ public class LedgerCoreService {
     }
 
     /**
-     * Background sweeper that automatically releases overdue ACTIVE pre-authorization holds.
+     * Background sweeper that drains all overdue ACTIVE pre-authorization holds using
+     * cursor pagination (id > afterId) so any single stuck hold can never starve remaining holds.
      */
     @Scheduled(cron = "${ledgerflow.hold-expire-cron:0 */1 * * * *}")
     public int expireOverdueHolds() {
-        List<HoldRecord> overdue = holdRepository.findExpiredHolds(
-                HoldStatus.ACTIVE, Instant.now(), PageRequest.of(0, 100));
         int expiredCount = 0;
-        for (HoldRecord hold : overdue) {
-            try {
-                releaseHoldInternal(
-                        hold.getHoldNo(),
-                        "auto-expire:" + hold.getHoldNo(),
-                        HoldStatus.EXPIRED);
-                expiredCount++;
-            } catch (InvalidStateTransitionException ignored) {
-                // Already captured or released concurrently by business thread
-            } catch (Exception ex) {
-                log.warn("Failed to auto-expire hold {}: {}", hold.getHoldNo(), ex.getMessage());
+        long afterId = 0L;
+        Instant cutoff = Instant.now();
+
+        while (true) {
+            List<HoldRecord> overdue = holdRepository.findExpiredHoldsAfterId(
+                    HoldStatus.ACTIVE, cutoff, afterId, PageRequest.of(0, 100));
+            if (overdue.isEmpty()) {
+                break;
+            }
+            for (HoldRecord hold : overdue) {
+                afterId = hold.getId();
+                try {
+                    releaseHoldInternal(
+                            hold.getHoldNo(),
+                            "auto-expire:" + hold.getHoldNo(),
+                            HoldStatus.EXPIRED);
+                    expiredCount++;
+                } catch (InvalidStateTransitionException ignored) {
+                    // Already captured or released concurrently by business thread
+                } catch (Exception ex) {
+                    log.warn("Failed to auto-expire hold {}: {}", hold.getHoldNo(), ex.getMessage());
+                }
             }
         }
         return expiredCount;
     }
 
+    private void reserveRedisAndRegisterSync(Long userId, long amount, String txTypeName) {
+        ReserveResult res = redisCache.reserveIfCached(userId, amount);
+        if (res.code() == RedisBalanceCacheService.RESERVE_INSUFFICIENT) {
+            metrics.recordInsufficientFunds();
+            throw new InsufficientFundsException(
+                    "Insufficient cached available balance (in-flight micro-billing reservation): "
+                            + res.balance() + " < " + amount);
+        }
+        boolean reserved = (res.code() == RedisBalanceCacheService.RESERVE_RESERVED);
+        try {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        metrics.recordTx(txTypeName);
+                    }
+
+                    @Override
+                    public void afterCompletion(int status) {
+                        if (reserved && status == STATUS_ROLLED_BACK) {
+                            safeApplyDeltaIfCached(userId, amount);
+                        }
+                    }
+                });
+            } else {
+                metrics.recordTx(txTypeName);
+            }
+        } catch (RuntimeException ex) {
+            if (reserved) {
+                safeApplyDeltaIfCached(userId, amount);
+            }
+            throw ex;
+        }
+    }
+
+    private void safeApplyDeltaIfCached(Long accountId, long delta) {
+        try {
+            redisCache.applyDeltaIfCached(accountId, delta);
+        } catch (Exception ex) {
+            log.warn("Post-commit Redis applyDeltaIfCached({}, {}) failed (reconciliation will heal): {}",
+                    accountId, delta, ex.getMessage());
+            metrics.recordRedisSyncError();
+        }
+    }
+
     private <T> T executeWithCasAndIdempotency(
             Long accountId,
             String idempotencyKey,
+            TxType expectedTxType,
+            String requestHash,
             Class<T> responseType,
             Supplier<T> transactionalWork) {
         int maxAttempts = Math.max(10, props.getOptimisticLockMaxRetries());
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             Optional<LedgerTransaction> existing =
                     txRepository.findByAccountIdAndIdempotencyKey(accountId, idempotencyKey);
-            if (existing.isPresent() && existing.get().getResponseSnapshot() != null) {
-                metrics.recordIdempotentHit();
-                return markAsReplay(fromJson(existing.get().getResponseSnapshot(), responseType));
+            if (existing.isPresent()) {
+                T replay = validateAndBuildReplay(existing.get(), expectedTxType, requestHash, responseType);
+                if (replay != null) {
+                    return replay;
+                }
             }
             try {
                 return requiresNewTx.execute(status -> {
                     Optional<LedgerTransaction> insideCheck =
                             txRepository.findByAccountIdAndIdempotencyKey(accountId, idempotencyKey);
-                    if (insideCheck.isPresent() && insideCheck.get().getResponseSnapshot() != null) {
-                        metrics.recordIdempotentHit();
-                        return markAsReplay(fromJson(insideCheck.get().getResponseSnapshot(), responseType));
+                    if (insideCheck.isPresent()) {
+                        T replay = validateAndBuildReplay(insideCheck.get(), expectedTxType, requestHash, responseType);
+                        if (replay != null) {
+                            return replay;
+                        }
                     }
                     return transactionalWork.get();
                 });
             } catch (DataIntegrityViolationException dupEx) {
-                // Concurrent thread with identical (account_id, idempotency_key) committed first
+                // Only treat as idempotency race if (account_id, idempotency_key) was actually committed;
+                // otherwise rethrow immediately (avoids 60x retry storm on length/check constraint errors!)
                 Optional<LedgerTransaction> committed =
                         txRepository.findByAccountIdAndIdempotencyKey(accountId, idempotencyKey);
-                if (committed.isPresent() && committed.get().getResponseSnapshot() != null) {
-                    metrics.recordIdempotentHit();
-                    return markAsReplay(fromJson(committed.get().getResponseSnapshot(), responseType));
+                if (committed.isPresent()) {
+                    T replay = validateAndBuildReplay(committed.get(), expectedTxType, requestHash, responseType);
+                    if (replay != null) {
+                        return replay;
+                    }
                 }
-                if (attempt == maxAttempts) {
-                    throw dupEx;
-                }
-                sleepBackoff(attempt);
-            } catch (OptimisticLockingFailureException | CannotAcquireLockException casEx) {
+                throw dupEx;
+            } catch (ConcurrencyFailureException casEx) {
                 if (attempt == maxAttempts) {
                     throw new LedgerException(
                             HttpStatus.CONFLICT,
@@ -606,6 +766,29 @@ public class LedgerCoreService {
             }
         }
         throw new IllegalStateException("Unreachable CAS loop exit");
+    }
+
+    private <T> T validateAndBuildReplay(
+            LedgerTransaction existing,
+            TxType expectedTxType,
+            String requestHash,
+            Class<T> responseType) {
+        if (existing.getTxType() != expectedTxType) {
+            throw new IdempotencyConflictException(
+                    "Idempotency-Key '" + existing.getIdempotencyKey()
+                            + "' was already used for " + existing.getTxType()
+                            + " and cannot be reused for " + expectedTxType);
+        }
+        if (existing.getRequestHash() != null && !existing.getRequestHash().equals(requestHash)) {
+            throw new IdempotencyConflictException(
+                    "Idempotency-Key '" + existing.getIdempotencyKey()
+                            + "' was already used with a different request payload");
+        }
+        if (existing.getResponseSnapshot() == null) {
+            return null;
+        }
+        metrics.recordIdempotentHit();
+        return markAsReplay(fromJson(existing.getResponseSnapshot(), responseType));
     }
 
     @SuppressWarnings("unchecked")
@@ -628,6 +811,11 @@ public class LedgerCoreService {
     private Account loadActiveAccount(Long accountId) {
         Account account = accountRepository.findById(accountId)
                 .orElseThrow(() -> new ResourceNotFoundException("Account not found: " + accountId));
+        if (account.getAccountType() != AccountType.USER_WALLET) {
+            throw new InvalidStateTransitionException(
+                    "System account " + accountId + " (" + account.getAccountType()
+                            + ") cannot be accessed via public billing API");
+        }
         if (!"ACTIVE".equalsIgnoreCase(account.getStatus())) {
             throw new InvalidStateTransitionException("Account " + accountId + " is not ACTIVE");
         }
@@ -665,6 +853,9 @@ public class LedgerCoreService {
         if (amount <= 0L) {
             throw new IllegalArgumentException("Amount must be strictly greater than 0 minor units");
         }
+        if (amount > ApiDtos.MAX_SAFE_AMOUNT) {
+            throw new IllegalArgumentException("Amount exceeds maximum safe minor-unit limit");
+        }
     }
 
     public static String normalizeIdempotencyKey(String key) {
@@ -676,6 +867,18 @@ public class LedgerCoreService {
             throw new IllegalArgumentException("Idempotency-Key exceeds max length of 128 characters");
         }
         return trimmed;
+    }
+
+    public static String computeRequestHash(String operation, Long accountId, long amount, String targetRef) {
+        String canonical = operation + "|" + accountId + "|" + amount + "|"
+                + (targetRef == null ? "" : targetRef.trim());
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
     }
 
     private static void validateNotBlank(String val, String field) {

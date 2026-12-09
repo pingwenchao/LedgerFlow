@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pingwenchao.ledgerflow.config.LedgerMetrics;
 import com.pingwenchao.ledgerflow.domain.Account;
+import com.pingwenchao.ledgerflow.domain.AccountType;
 import com.pingwenchao.ledgerflow.domain.BucketType;
 import com.pingwenchao.ledgerflow.domain.EntryDirection;
 import com.pingwenchao.ledgerflow.domain.LedgerEntry;
@@ -15,7 +16,6 @@ import com.pingwenchao.ledgerflow.repository.AccountRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerEntryRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerTransactionRepository;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -34,6 +34,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
 public class BatchLedgerConsumer {
+
+    public static final String LISTENER_ID = "microChargeBatchListener";
 
     private static final Logger log = LoggerFactory.getLogger(BatchLedgerConsumer.class);
 
@@ -68,7 +70,16 @@ public class BatchLedgerConsumer {
                         .orElseThrow(() -> new IllegalStateException("Missing revenue shard account: " + no)));
     }
 
+    private static boolean isStructurallyInvalid(MicroChargeEvent ev) {
+        return ev == null
+                || ev.accountId() == null
+                || ev.txNo() == null || ev.txNo().isBlank()
+                || ev.idempotencyKey() == null || ev.idempotencyKey().isBlank()
+                || ev.amount() <= 0L;
+    }
+
     @KafkaListener(
+            id = LISTENER_ID,
             topics = "${ledgerflow.kafka.micro-charge-topic:ledger.micro.charges}",
             containerFactory = "batchKafkaListenerContainerFactory")
     public void consumeBatch(List<MicroChargeEvent> events) {
@@ -76,15 +87,14 @@ public class BatchLedgerConsumer {
             return;
         }
 
-        // Locate the first poison record in Kafka offset order.
+        // Locate the first structurally invalid / poison record in Kafka offset order.
         // If a valid prefix precedes it, commit the prefix in its own DB transaction FIRST,
         // then throw BatchListenerFailedException(msg, poisonIdx) so Spring Kafka commits
         // offsets [0..poisonIdx-1], retries and DLQs ONLY the single poison record, and
         // re-delivers [poisonIdx+1..N-1] cleanly without dropping healthy sibling events!
         int poisonIdx = -1;
         for (int i = 0; i < events.size(); i++) {
-            MicroChargeEvent ev = events.get(i);
-            if (ev == null || ev.simulatePoison() || ev.amount() <= 0) {
+            if (isStructurallyInvalid(events.get(i))) {
                 poisonIdx = i;
                 break;
             }
@@ -97,16 +107,33 @@ public class BatchLedgerConsumer {
         }
 
         List<MicroChargeEvent> validSlice = poisonIdx > 0 ? events.subList(0, poisonIdx) : events;
-        requiresNewTx.executeWithoutResult(status -> persistValidBatch(validSlice));
+        try {
+            Integer persisted = requiresNewTx.execute(status -> persistValidBatch(validSlice));
+            recordCommittedMetrics(persisted != null ? persisted : 0);
+        } catch (BadRecordAtIndexException badRec) {
+            int failedIdx = badRec.getBatchIndex();
+            if (failedIdx > 0) {
+                Integer prefixPersisted = requiresNewTx.execute(
+                        status -> persistValidBatch(validSlice.subList(0, failedIdx)));
+                recordCommittedMetrics(prefixPersisted != null ? prefixPersisted : 0);
+            }
+            throw new BatchListenerFailedException(badRec.getMessage(), failedIdx);
+        }
 
         if (poisonIdx > 0) {
             MicroChargeEvent bad = events.get(poisonIdx);
             throw new BatchListenerFailedException(
-                    "Poison micro-charge event rejected: " + bad.txNo(), poisonIdx);
+                    "Poison micro-charge event rejected: " + (bad != null ? bad.txNo() : "null"), poisonIdx);
         }
     }
 
-    private void persistValidBatch(List<MicroChargeEvent> events) {
+    private void recordCommittedMetrics(int count) {
+        for (int i = 0; i < count; i++) {
+            metrics.recordTx(TxType.MICRO_CHARGE.name());
+        }
+    }
+
+    private int persistValidBatch(List<MicroChargeEvent> events) {
         // Collect all user account IDs + their corresponding sharded revenue account IDs as scalar IDs
         // (never loading unlocked entities into Hibernate L1 cache!) and lock strictly in account_id ASC order!
         Set<Long> lockIds = new TreeSet<>();
@@ -124,14 +151,15 @@ public class BatchLedgerConsumer {
             accountMap.put(acc.getId(), acc);
         }
 
-        List<MicroChargeEvent> orderedEvents = new ArrayList<>(events);
-        orderedEvents.sort(Comparator.comparing(MicroChargeEvent::accountId)
-                .thenComparing(e -> e.occurredAt() != null ? e.occurredAt().toEpochMilli() : 0L));
-
+        // All required account rows are now pessimistically locked in strict id ASC order.
+        // Process events in exact Kafka offset order so any missing-account / DB-underflow
+        // failure pinpoints the exact lowest offset index for prefix-commit + single-record DLQ isolation.
         Set<String> seenInBatch = new HashSet<>();
-        List<LedgerEntry> entriesToSave = new ArrayList<>(orderedEvents.size() * 2);
+        List<LedgerEntry> entriesToSave = new ArrayList<>(events.size() * 2);
+        int persistedCount = 0;
 
-        for (MicroChargeEvent ev : orderedEvents) {
+        for (int i = 0; i < events.size(); i++) {
+            MicroChargeEvent ev = events.get(i);
             String dedupKey = ev.accountId() + ":" + ev.idempotencyKey();
             if (!seenInBatch.add(dedupKey)) {
                 continue;
@@ -144,16 +172,17 @@ public class BatchLedgerConsumer {
 
             Account user = accountMap.get(ev.accountId());
             Account revenue = accountMap.get(userToRevenueShardId.get(ev.accountId()));
-            if (user == null || revenue == null) {
-                throw new IllegalStateException("Target or revenue shard account missing for micro-charge: " + ev.accountId());
+            if (user == null || revenue == null || user.getAccountType() != AccountType.USER_WALLET) {
+                throw new BadRecordAtIndexException(
+                        i, "Target wallet or revenue shard account invalid/missing for micro-charge: " + ev.accountId());
             }
             if (user.getAvailableBalance() < ev.amount()) {
-                throw new IllegalStateException(
-                        "DB balance underflow for account " + user.getId() + " on tx " + ev.txNo());
+                throw new BadRecordAtIndexException(
+                        i, "DB balance underflow for account " + user.getId() + " on tx " + ev.txNo());
             }
 
-            user.setAvailableBalance(user.getAvailableBalance() - ev.amount());
-            revenue.setAvailableBalance(revenue.getAvailableBalance() + ev.amount());
+            user.setAvailableBalance(Math.subtractExact(user.getAvailableBalance(), ev.amount()));
+            revenue.setAvailableBalance(Math.addExact(revenue.getAvailableBalance(), ev.amount()));
 
             LedgerTransaction tx = new LedgerTransaction(
                     ev.txNo(),
@@ -162,6 +191,8 @@ public class BatchLedgerConsumer {
                     TxType.MICRO_CHARGE,
                     ev.amount(),
                     ev.referenceId());
+            tx.setRequestHash(LedgerCoreService.computeRequestHash(
+                    "MICRO_CHARGE", ev.accountId(), ev.amount(), ev.referenceId()));
             TransactionResponse snap = new TransactionResponse(
                     ev.txNo(),
                     user.getId(),
@@ -183,7 +214,7 @@ public class BatchLedgerConsumer {
             entriesToSave.add(new LedgerEntry(
                     tx.getId(), revenue.getId(), BucketType.AVAILABLE,
                     EntryDirection.CREDIT, ev.amount(), revenue.getAvailableBalance()));
-            metrics.recordTx(TxType.MICRO_CHARGE.name());
+            persistedCount++;
         }
 
         if (!entriesToSave.isEmpty()) {
@@ -192,6 +223,7 @@ public class BatchLedgerConsumer {
             accountRepository.flush();
             entryRepository.flush();
         }
+        return persistedCount;
     }
 
     private String toJson(Object obj) {
@@ -199,6 +231,19 @@ public class BatchLedgerConsumer {
             return objectMapper.writeValueAsString(obj);
         } catch (JsonProcessingException e) {
             return null;
+        }
+    }
+
+    private static final class BadRecordAtIndexException extends RuntimeException {
+        private final int batchIndex;
+
+        BadRecordAtIndexException(int batchIndex, String message) {
+            super(message);
+            this.batchIndex = batchIndex;
+        }
+
+        int getBatchIndex() {
+            return batchIndex;
         }
     }
 }

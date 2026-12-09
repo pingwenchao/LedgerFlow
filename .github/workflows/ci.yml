@@ -8,8 +8,9 @@ on:
 
 jobs:
   testcontainers-suite:
-    name: Build & 58 Testcontainers Integration Tests (Java 17 · MySQL 8 · Redis 7 · Kafka)
+    name: Build & 77 Testcontainers Integration Tests (Java 17 · MySQL 8 · Redis 7 · Kafka)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -24,5 +25,16 @@ jobs:
       - name: Make mvnw executable
         run: chmod +x mvnw
 
-      - name: Run all 58 Testcontainers integration tests
+      - name: Run all 77 Testcontainers integration tests
         run: ./mvnw -B verify
+
+  docker-build-check:
+    name: Verify Multi-Stage Docker Image Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build production Docker image
+        run: docker build -t ledgerflow:ci-check .

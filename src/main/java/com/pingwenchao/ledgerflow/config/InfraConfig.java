@@ -20,6 +20,8 @@ import org.springframework.util.backoff.FixedBackOff;
 @Configuration
 public class InfraConfig {
 
+    private static final int DLQ_PARTITIONS = 2;
+
     @Bean
     @SuppressWarnings("rawtypes")
     public DefaultRedisScript<List> preDeductRedisScript() {
@@ -48,6 +50,23 @@ public class InfraConfig {
     }
 
     @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> reserveIfCachedRedisScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/reserve_if_cached.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    public DefaultRedisScript<Long> casSyncBalanceRedisScript() {
+        DefaultRedisScript<Long> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/cas_sync_balance.lua"));
+        script.setResultType(Long.class);
+        return script;
+    }
+
+    @Bean
     public NewTopic microChargeTopic(LedgerProperties props) {
         return TopicBuilder.name(props.getKafka().getMicroChargeTopic())
                 .partitions(4)
@@ -58,7 +77,7 @@ public class InfraConfig {
     @Bean
     public NewTopic microChargeDlqTopic(LedgerProperties props) {
         return TopicBuilder.name(props.getKafka().getMicroChargeDlqTopic())
-                .partitions(2)
+                .partitions(DLQ_PARTITIONS)
                 .replicas(1)
                 .build();
     }
@@ -69,7 +88,9 @@ public class InfraConfig {
             LedgerProperties props) {
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
                 kafkaTemplate,
-                (record, ex) -> new TopicPartition(props.getKafka().getMicroChargeDlqTopic(), 0));
+                (record, ex) -> new TopicPartition(
+                        props.getKafka().getMicroChargeDlqTopic(),
+                        Math.floorMod(record.partition(), DLQ_PARTITIONS)));
         // Retry 3 times (interval 100ms) before routing poison records to DLQ
         return new DefaultErrorHandler(recoverer, new FixedBackOff(100L, 3L));
     }

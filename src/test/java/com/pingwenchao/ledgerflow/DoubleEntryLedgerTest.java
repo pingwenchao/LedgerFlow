@@ -10,25 +10,33 @@ import com.pingwenchao.ledgerflow.dto.ApiDtos.CaptureHoldRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.CreateAccountRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.CreateHoldRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.DepositRequest;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.DirectChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.HoldResponse;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.RefundRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.TransactionResponse;
 import com.pingwenchao.ledgerflow.exception.InvalidStateTransitionException;
+import com.pingwenchao.ledgerflow.exception.LedgerException;
 import com.pingwenchao.ledgerflow.repository.LedgerEntryRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerTransactionRepository;
 import com.pingwenchao.ledgerflow.service.LedgerCoreService;
+import com.pingwenchao.ledgerflow.service.MicroBillingService;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 
 /**
- * 12 Double-Entry Accounting & Pre-Authorization Hold State Machine Tests.
+ * 16 Double-Entry Accounting, Account Guardrails & Pre-Authorization Hold State Machine Tests.
  */
 class DoubleEntryLedgerTest extends AbstractIntegrationTest {
 
     @Autowired
     private LedgerCoreService ledgerService;
+
+    @Autowired
+    private MicroBillingService microBillingService;
 
     @Autowired
     private LedgerTransactionRepository txRepository;
@@ -213,5 +221,77 @@ class DoubleEntryLedgerTest extends AbstractIntegrationTest {
         ledgerService.refund(UUID.randomUUID().toString(), new RefundRequest(c1.txNo(), 5_000L, "rebate"));
 
         assertThat(entryRepository.computeGlobalNetSum()).isZero();
+    }
+
+    @Test
+    void test13_publicApisRejectSystemClearingAndPlatformRevenueAccountIds() {
+        // IDs 1..16 are SYS_CLEARING_CNY_00..15; IDs 17..32 are SYS_REVENUE_CNY_00..15
+        assertThatThrownBy(() -> ledgerService.deposit(
+                UUID.randomUUID().toString(), new DepositRequest(1L, 1_000L, null)))
+                .isInstanceOf(InvalidStateTransitionException.class);
+        assertThatThrownBy(() -> ledgerService.directCharge(
+                UUID.randomUUID().toString(), new DirectChargeRequest(17L, 100L, null)))
+                .isInstanceOf(InvalidStateTransitionException.class);
+        assertThatThrownBy(() -> ledgerService.createHold(
+                UUID.randomUUID().toString(), new CreateHoldRequest(17L, 100L, 60L, null)))
+                .isInstanceOf(InvalidStateTransitionException.class);
+        assertThatThrownBy(() -> microBillingService.chargeMicro(
+                UUID.randomUUID().toString(), new MicroChargeRequest(17L, 100L, null)))
+                .isInstanceOf(InvalidStateTransitionException.class);
+    }
+
+    @Test
+    void test14_createAccountRejectsUnsupportedCurrencyAndCrossTenantAccountNoConflict() {
+        assertThatThrownBy(() -> ledgerService.createAccount(
+                new CreateAccountRequest("USD_" + UUID.randomUUID(), "TENANT_A", "USD")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("CNY");
+
+        String sharedAccountNo = "ACC_TENANT_" + UUID.randomUUID();
+        AccountResponse created = ledgerService.createAccount(
+                new CreateAccountRequest(sharedAccountNo, "TENANT_ALPHA", null));
+        assertThat(created.currency()).isEqualTo("CNY");
+
+        // Same tenant + same accountNo is idempotent
+        AccountResponse sameTenant = ledgerService.createAccount(
+                new CreateAccountRequest(sharedAccountNo, "TENANT_ALPHA", "cny"));
+        assertThat(sameTenant.id()).isEqualTo(created.id());
+
+        // Different tenant + same accountNo must fail with 409 Conflict
+        assertThatThrownBy(() -> ledgerService.createAccount(
+                new CreateAccountRequest(sharedAccountNo, "TENANT_BETA", "CNY")))
+                .isInstanceOf(LedgerException.class)
+                .satisfies(ex -> assertThat(((LedgerException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT));
+    }
+
+    @Test
+    void test15_expiredHoldCannotBeCapturedEvenBeforeBackgroundSweeperRuns() throws Exception {
+        AccountResponse acc = newWallet();
+        ledgerService.deposit(UUID.randomUUID().toString(), new DepositRequest(acc.id(), 10_000L, null));
+        HoldResponse hold = ledgerService.createHold(
+                UUID.randomUUID().toString(), new CreateHoldRequest(acc.id(), 4_000L, 1L, "EXP_TEST"));
+
+        Thread.sleep(1_250L);
+
+        assertThatThrownBy(() -> ledgerService.captureHold(
+                hold.holdNo(), UUID.randomUUID().toString(), new CaptureHoldRequest(4_000L)))
+                .isInstanceOf(InvalidStateTransitionException.class)
+                .hasMessageContaining("expired");
+    }
+
+    @Test
+    void test16_createHoldRejectsNonPositiveOrExcessiveTtlSeconds() {
+        AccountResponse acc = newWallet();
+        ledgerService.deposit(UUID.randomUUID().toString(), new DepositRequest(acc.id(), 5_000L, null));
+
+        assertThatThrownBy(() -> ledgerService.createHold(
+                UUID.randomUUID().toString(), new CreateHoldRequest(acc.id(), 1_000L, 0L, null)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ledgerService.createHold(
+                UUID.randomUUID().toString(), new CreateHoldRequest(acc.id(), 1_000L, -5L, null)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ledgerService.createHold(
+                UUID.randomUUID().toString(), new CreateHoldRequest(acc.id(), 1_000L, 3_000_000L, null)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

@@ -44,6 +44,9 @@ public class LedgerTransaction {
     @Column(name = "reference_id", length = 128)
     private String referenceId;
 
+    @Column(name = "request_hash", length = 64)
+    private String requestHash;
+
     @Column(name = "response_snapshot", columnDefinition = "JSON")
     private String responseSnapshot;
 
@@ -117,6 +120,14 @@ public class LedgerTransaction {
 
     public String getReferenceId() {
         return referenceId;
+    }
+
+    public String getRequestHash() {
+        return requestHash;
+    }
+
+    public void setRequestHash(String requestHash) {
+        this.requestHash = requestHash;
     }
 
     public String getResponseSnapshot() {

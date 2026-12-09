@@ -7,7 +7,9 @@ import com.pingwenchao.ledgerflow.config.LedgerMetrics;
 import com.pingwenchao.ledgerflow.config.LedgerProperties;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.AccountResponse;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.CreateAccountRequest;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.CreateHoldRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.DepositRequest;
+import com.pingwenchao.ledgerflow.dto.ApiDtos.DirectChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeResponse;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.ReconciliationReportResponse;
@@ -44,12 +46,14 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.support.SendResult;
 
 /**
- * 13 Redis Lua Atomic Pre-Deduction + Sync Kafka Ack + Poison Isolation + Rollback + DLQ Tests.
+ * 16 Redis Lua Atomic Pre-Deduction + Cross-Path Isolation + Sync Kafka Ack + Poison/Underflow DLQ Tests.
  */
 class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
 
@@ -79,6 +83,9 @@ class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
 
     @Autowired
     private KafkaTemplate<String, Object> kafkaTemplate;
+
+    @Autowired
+    private KafkaListenerEndpointRegistry listenerRegistry;
 
     @Autowired
     private LedgerProperties props;
@@ -327,14 +334,14 @@ class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
     void test10_poisonKafkaEventRetriesThreeTimesAndRoutesToDlqTopic() throws Exception {
         AccountResponse acc = fundedHotWallet(2_000L);
         String poisonTxNo = LedgerCoreService.generateNo("POISON");
+        // Non-positive amount triggers deterministic poison rejection without test-only schema fields
         MicroChargeEvent poison = new MicroChargeEvent(
                 poisonTxNo,
                 acc.id(),
                 "poison-" + UUID.randomUUID(),
-                100L,
+                -100L,
                 "BAD",
-                Instant.now(),
-                true);
+                Instant.now());
 
         kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), String.valueOf(acc.id()), poison)
                 .get(5, TimeUnit.SECONDS);
@@ -416,16 +423,25 @@ class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
         String healthyTx2 = LedgerCoreService.generateNo("MCH");
 
         MicroChargeEvent ev1 = new MicroChargeEvent(
-                healthyTx1, acc.id(), "sib1-" + UUID.randomUUID(), 200L, "SIB1", Instant.now(), false);
+                healthyTx1, acc.id(), "sib1-" + UUID.randomUUID(), 200L, "SIB1", Instant.now());
         MicroChargeEvent bad = new MicroChargeEvent(
-                poisonTx, acc.id(), "sib-bad-" + UUID.randomUUID(), 100L, "BAD", Instant.now(), true);
+                poisonTx, acc.id(), "sib-bad-" + UUID.randomUUID(), 0L, "BAD", Instant.now());
         MicroChargeEvent ev2 = new MicroChargeEvent(
-                healthyTx2, acc.id(), "sib2-" + UUID.randomUUID(), 300L, "SIB2", Instant.now(), false);
+                healthyTx2, acc.id(), "sib2-" + UUID.randomUUID(), 300L, "SIB2", Instant.now());
 
-        // Send [healthy1, poison, healthy2] to the exact same partition
-        kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, ev1).get(5, TimeUnit.SECONDS);
-        kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, bad).get(5, TimeUnit.SECONDS);
-        kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, ev2).get(5, TimeUnit.SECONDS);
+        // Pause listener so [ev1, bad, ev2] deterministically accumulate on the same partition
+        // and land in a SINGLE batch (exercising poisonIdx == 1 prefix commit + single-record DLQ!)
+        MessageListenerContainer container = listenerRegistry.getListenerContainer(BatchLedgerConsumer.LISTENER_ID);
+        assertThat(container).isNotNull();
+        container.pause();
+        try {
+            Awaitility.await().atMost(Duration.ofSeconds(10)).until(container::isContainerPaused);
+            kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, ev1).get(5, TimeUnit.SECONDS);
+            kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, bad).get(5, TimeUnit.SECONDS);
+            kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), key, ev2).get(5, TimeUnit.SECONDS);
+        } finally {
+            container.resume();
+        }
 
         // Both healthy siblings must persist in MySQL (10,000 - 200 - 300 = 9,500)
         Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
@@ -453,6 +469,159 @@ class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
                 assertThat(payloads).anyMatch(v -> v != null && v.contains(poisonTx));
             });
             assertThat(payloads).noneMatch(v -> v != null && (v.contains(healthyTx1) || v.contains(healthyTx2)));
+        }
+    }
+
+    @Test
+    void test14_crossPathDirectChargeAndHoldCannotDoubleSpendAgainstInFlightMicroCharge() {
+        AccountResponse acc = fundedHotWallet(1_000L);
+        MessageListenerContainer container = listenerRegistry.getListenerContainer(BatchLedgerConsumer.LISTENER_ID);
+        assertThat(container).isNotNull();
+
+        container.pause();
+        try {
+            Awaitility.await().atMost(Duration.ofSeconds(10)).until(container::isContainerPaused);
+
+            // Path B deducts 800 in Redis (in-flight in Kafka; MySQL still shows 1,000)
+            MicroChargeResponse micro = microBillingService.chargeMicro(
+                    "mch-inflight-" + UUID.randomUUID(), new MicroChargeRequest(acc.id(), 800L, "MCH_800"));
+            assertThat(micro.remainingCachedBalance()).isEqualTo(200L);
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(1_000L);
+
+            // Path A directCharge(800) and createHold(800) MUST be rejected via reserve_if_cached.lua!
+            assertThatThrownBy(() -> ledgerService.directCharge(
+                    "path-a-chg-" + UUID.randomUUID(), new DirectChargeRequest(acc.id(), 800L, "DBL_CHG")))
+                    .isInstanceOf(InsufficientFundsException.class);
+            assertThatThrownBy(() -> ledgerService.createHold(
+                    "path-a-hld-" + UUID.randomUUID(), new CreateHoldRequest(acc.id(), 800L, 600L, "DBL_HLD")))
+                    .isInstanceOf(InsufficientFundsException.class);
+
+            // Remaining 200 CAN still be charged via Path A cleanly
+            ledgerService.directCharge(
+                    "path-a-ok-" + UUID.randomUUID(), new DirectChargeRequest(acc.id(), 200L, "OK_200"));
+            assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id())))
+                    .isEqualTo("0");
+        } finally {
+            container.resume();
+        }
+
+        // Once Kafka drains, MySQL and Redis both settle at exactly 0 with 0 anomalies
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isZero();
+            assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id()))).isEqualTo("0");
+            assertThat(reconciliationService.runReconciliation().anomalyCount()).isZero();
+        });
+    }
+
+    @Test
+    void test15_concurrentCrossPathPathAAndPathBRaceZeroDoubleSpend() throws Exception {
+        AccountResponse acc = fundedHotWallet(10_000L); // Exact 20 slots of 500
+        int threads = 40; // 20 Path A directCharge + 20 Path B chargeMicro
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger succeeded = new AtomicInteger();
+        AtomicInteger insufficient = new AtomicInteger();
+        List<Future<?>> futures = new ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            final boolean isPathB = (i % 2 == 0);
+            futures.add(pool.submit(() -> {
+                ready.countDown();
+                try {
+                    start.await();
+                    if (isPathB) {
+                        microBillingService.chargeMicro(
+                                UUID.randomUUID().toString(), new MicroChargeRequest(acc.id(), 500L, "RACE_B"));
+                    } else {
+                        ledgerService.directCharge(
+                                UUID.randomUUID().toString(), new DirectChargeRequest(acc.id(), 500L, "RACE_A"));
+                    }
+                    succeeded.incrementAndGet();
+                } catch (InsufficientFundsException ex) {
+                    insufficient.incrementAndGet();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+        }
+
+        ready.await(5, TimeUnit.SECONDS);
+        start.countDown();
+        for (Future<?> f : futures) {
+            f.get(30, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+
+        assertThat(succeeded.get()).isEqualTo(20);
+        assertThat(insufficient.get()).isEqualTo(20);
+        assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id()))).isEqualTo("0");
+
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isZero();
+            assertThat(reconciliationService.runReconciliation().anomalyCount()).isZero();
+        });
+    }
+
+    @Test
+    void test16_batchConsumerIsolatesPerRecordDbUnderflowWithoutPoisoningHealthySiblings() throws Exception {
+        AccountResponse accA = fundedHotWallet(5_000L);
+        AccountResponse accB = fundedHotWallet(100L); // Too low for 999_999 underflow event
+        AccountResponse accC = fundedHotWallet(5_000L);
+
+        // Route all 3 to the exact same partition key so they land in a single batch
+        String sharedPartitionKey = "underflow-batch-" + UUID.randomUUID();
+        String txA = LedgerCoreService.generateNo("MCH");
+        String txUnderflow = LedgerCoreService.generateNo("UNDERFLOW");
+        String txC = LedgerCoreService.generateNo("MCH");
+
+        MicroChargeEvent evA = new MicroChargeEvent(
+                txA, accA.id(), "uf-a-" + UUID.randomUUID(), 200L, "A", Instant.now());
+        MicroChargeEvent evBad = new MicroChargeEvent(
+                txUnderflow, accB.id(), "uf-b-" + UUID.randomUUID(), 999_999L, "B_UF", Instant.now());
+        MicroChargeEvent evC = new MicroChargeEvent(
+                txC, accC.id(), "uf-c-" + UUID.randomUUID(), 300L, "C", Instant.now());
+
+        MessageListenerContainer container = listenerRegistry.getListenerContainer(BatchLedgerConsumer.LISTENER_ID);
+        assertThat(container).isNotNull();
+        container.pause();
+        try {
+            Awaitility.await().atMost(Duration.ofSeconds(10)).until(container::isContainerPaused);
+            kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), sharedPartitionKey, evA).get(5, TimeUnit.SECONDS);
+            kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), sharedPartitionKey, evBad).get(5, TimeUnit.SECONDS);
+            kafkaTemplate.send(props.getKafka().getMicroChargeTopic(), sharedPartitionKey, evC).get(5, TimeUnit.SECONDS);
+        } finally {
+            container.resume();
+        }
+
+        // Healthy siblings accA and accC MUST commit cleanly; accB remains untouched at 100
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(accA.id()).availableBalance()).isEqualTo(4_800L);
+            assertThat(ledgerService.getAccount(accC.id()).availableBalance()).isEqualTo(4_700L);
+            assertThat(ledgerService.getAccount(accB.id()).availableBalance()).isEqualTo(100L);
+            assertThat(txRepository.findByTxNo(txA)).isPresent();
+            assertThat(txRepository.findByTxNo(txC)).isPresent();
+            assertThat(txRepository.findByTxNo(txUnderflow)).isEmpty();
+        });
+
+        // Verify ONLY the underflow event landed in DLQ
+        Map<String, Object> consumerProps = Map.of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ConsumerConfig.GROUP_ID_CONFIG, "dlq-underflow-" + UUID.randomUUID(),
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class,
+                ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+
+        try (Consumer<String, String> dlqConsumer =
+                new DefaultKafkaConsumerFactory<String, String>(consumerProps).createConsumer()) {
+            dlqConsumer.subscribe(List.of(props.getKafka().getMicroChargeDlqTopic()));
+            List<String> payloads = new ArrayList<>();
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                ConsumerRecords<String, String> records = dlqConsumer.poll(Duration.ofMillis(500));
+                records.forEach(r -> payloads.add(r.value()));
+                assertThat(payloads).anyMatch(v -> v != null && v.contains(txUnderflow));
+            });
+            assertThat(payloads).noneMatch(v -> v != null && (v.contains(txA) || v.contains(txC)));
         }
     }
 }

@@ -16,6 +16,7 @@ public class LedgerMetrics {
     private final Counter microChargeRollback;
     private final Counter reconciliationAnomalies;
     private final Counter redisDriftRepaired;
+    private final Counter redisSyncErrors;
     private final Timer microChargeLatency;
 
     public LedgerMetrics(MeterRegistry registry) {
@@ -38,9 +39,12 @@ public class LedgerMetrics {
         this.redisDriftRepaired = Counter.builder("ledger_redis_drift_repaired_total")
                 .description("Total persistent Redis-vs-MySQL balance drifts repaired by reconciliation")
                 .register(registry);
+        this.redisSyncErrors = Counter.builder("ledger_redis_sync_error_total")
+                .description("Total post-commit Redis cache sync failures deferred to reconciliation self-healing")
+                .register(registry);
         this.microChargeLatency = Timer.builder("ledger_micro_charge_latency")
                 .description("Latency of high-frequency micro-charge endpoint")
-                .publishPercentiles(0.5, 0.95, 0.99)
+                .publishPercentileHistogram()
                 .register(registry);
     }
 
@@ -59,8 +63,11 @@ public class LedgerMetrics {
         insufficientFunds.increment();
     }
 
-    public void recordMicroChargeSuccess(long nanos) {
+    public void recordMicroChargeSuccess() {
         microChargeSuccess.increment();
+    }
+
+    public void recordMicroChargeLatency(long nanos) {
         microChargeLatency.record(nanos, TimeUnit.NANOSECONDS);
     }
 
@@ -78,5 +85,9 @@ public class LedgerMetrics {
         if (count > 0) {
             redisDriftRepaired.increment(count);
         }
+    }
+
+    public void recordRedisSyncError() {
+        redisSyncErrors.increment();
     }
 }

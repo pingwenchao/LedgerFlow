@@ -100,6 +100,12 @@ public class ReconciliationAnomaly {
         return diffAmount;
     }
 
+    public void updateBalances(long recordedBalance, long computedBalance) {
+        this.recordedBalance = recordedBalance;
+        this.computedBalance = computedBalance;
+        this.diffAmount = recordedBalance - computedBalance;
+    }
+
     public AnomalyStatus getStatus() {
         return status;
     }
