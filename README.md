@@ -4,7 +4,7 @@
 ![Java 17](https://img.shields.io/badge/Java-17-ED8B00?logo=openjdk&logoColor=white)
 ![Spring Boot 3.4](https://img.shields.io/badge/Spring_Boot-3.4.1-6DB33F?logo=springboot&logoColor=white)
 ![Testcontainers](https://img.shields.io/badge/Testcontainers-84%2F84_Passing-2496ED?logo=docker&logoColor=white)
-![k6 Benchmark](https://img.shields.io/badge/k6_Benchmark-8%2C601.33_TPS_%7C_P99_30.75ms-7D64FF?logo=k6&logoColor=white)
+![k6 Benchmark](https://img.shields.io/badge/k6_Benchmark-8%2C023.39_TPS_%7C_P99_38.14ms-7D64FF?logo=k6&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
 > Production-grade billing and double-entry accounting engine built with **Java 17**, **Spring Boot 3**, **MySQL 8.0**, **Redis 7 (Atomic Lua)**, **Apache Kafka (KRaft Batched Persistence)**, **Testcontainers (84 Concurrent Race, Chaos & HTTP Contract Tests)**, **`k6` 60s / 200-VU Load Benchmarking**, **Interactive OpenAPI / Swagger UI**, and **Micrometer / Prometheus / Pre-Provisioned Grafana Dashboard**.
@@ -60,11 +60,11 @@ Executed via [`scripts/k6/mixed_load_test.js`](scripts/k6/mixed_load_test.js) (`
 
 | Metric | Target | Measured Result | Status |
 | :--- | :---: | :---: | :---: |
-| **Sustained HTTP Throughput (`http_reqs`)** | >= 2,500 TPS | **8,601.33 TPS** (`653,345` reqs / 60s ramp to 200 VUs) | **3.44x Target** |
-| **Micro-Charge Latency (`P50` / `P95` / `P99`, Sync Kafka Ack)** | P99 < 45 ms | **6.94 ms / 25.61 ms / 30.75 ms** (avg **12.39 ms**) | **PASS** |
-| **HTTP Error Rate (`http_req_failed`)** | < 1.00% | **0.00%** (`1 / 653,345 = 0.00015%`) | **PASS** |
-| **Duplicate `Idempotency-Key` Replays Absorbed** | 0 Double-Charges | **81,501 replays (`1,072.97/s`) -> 0 Duplicate Charges** | **100% Safe** |
-| **Assertion Checks (`checks_succeeded`)** | >= 99.9% | **99.99%** (`734,698 / 734,699`) | **PASS** |
+| **Sustained HTTP Throughput (`http_reqs`)** | >= 2,500 TPS | **8,023.39 TPS** (`621,968` reqs / 60s ramp to 200 VUs) | **3.21x Target** |
+| **Micro-Charge Latency (`P50` / `P95` / `P99`, Sync Kafka Ack)** | P99 < 45 ms | **7.82 ms / 28.61 ms / 38.14 ms** (avg **13.00 ms**) | **PASS** |
+| **HTTP Error Rate (`http_req_failed`)** | < 1.00% | **0.00%** (`1 / 621,968 = 0.00016%`) | **PASS** |
+| **Duplicate `Idempotency-Key` Replays Absorbed** | 0 Double-Charges | **77,581 replays (`1,000.79/s`) -> 0 Duplicate Charges** | **100% Safe** |
+| **Assertion Checks (`checks_succeeded`)** | >= 99.9% | **99.99%** (`699,401 / 699,402`) | **PASS** |
 | **Post-Load `T+0` Reconciliation (`anomalyCount` / `netSum` / `redisDrifts`)** | `0` / `0` / `0` | **`anomalyCount = 0`, `globalLedgerNetSum = 0`, `redisDriftsRepaired = 0`** | **100% Balanced** |
 
 ---
