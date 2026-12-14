@@ -5,7 +5,7 @@
 -- ARGV[2]: expected idempotency payload "txNo|amount|requestHash" (only rollback if we own this key!)
 
 local existingPayload = redis.call('GET', KEYS[2])
-if existingPayload == ARGV[2] then
+if existingPayload == ARGV[2] or existingPayload == ('UNCERTAIN|' .. ARGV[2]) then
     redis.call('DEL', KEYS[2])
     if redis.call('EXISTS', KEYS[1]) == 1 then
         local restored = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))

@@ -106,7 +106,14 @@ public class LedgerCoreService {
         this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
+    public record AccountCreationResult(AccountResponse account, boolean created) {
+    }
+
     public AccountResponse createAccount(CreateAccountRequest req) {
+        return createAccount(null, req).account();
+    }
+
+    public AccountCreationResult createAccount(String idempotencyKey, CreateAccountRequest req) {
         validateNotBlank(req.accountNo(), "accountNo");
         validateNotBlank(req.tenantId(), "tenantId");
         String trimmedAccountNo = req.accountNo().trim();
@@ -124,37 +131,76 @@ public class LedgerCoreService {
             throw new IllegalArgumentException(
                     "Unsupported currency '" + req.currency() + "'; LedgerFlow currently supports only CNY");
         }
+        String idem = idempotencyKey != null ? normalizeIdempotencyKey(idempotencyKey) : null;
+        String requestHash = computeRequestHash(
+                "CREATE_ACCOUNT", 0L, 0L, trimmedTenantId + "|" + trimmedAccountNo + "|" + normalizedCurrency);
 
-        Account created;
+        record AccountSaveOutcome(Account account, boolean created) {
+        }
+
+        AccountSaveOutcome outcome;
         try {
-            created = requiresNewTx.execute(status -> {
-                Optional<Account> existing = accountRepository.findByAccountNo(trimmedAccountNo);
-                if (existing.isPresent()) {
-                    verifySameTenant(existing.get(), trimmedTenantId);
-                    return existing.get();
+            outcome = requiresNewTx.execute(status -> {
+                if (idem != null) {
+                    Optional<Account> byIdem = accountRepository.findByIdempotencyKey(idem);
+                    if (byIdem.isPresent()) {
+                        Account existing = byIdem.get();
+                        verifyAccountIdempotencyHash(existing, idem, requestHash);
+                        metrics.recordIdempotentHit();
+                        return new AccountSaveOutcome(existing, false);
+                    }
+                }
+                Optional<Account> existingByNo = accountRepository.findByAccountNo(trimmedAccountNo);
+                if (existingByNo.isPresent()) {
+                    verifySameTenant(existingByNo.get(), trimmedTenantId);
+                    return new AccountSaveOutcome(existingByNo.get(), false);
                 }
                 Account account = new Account(
                         trimmedAccountNo,
                         trimmedTenantId,
                         AccountType.USER_WALLET,
                         normalizedCurrency);
-                return accountRepository.saveAndFlush(account);
+                account.setIdempotencyKey(idem);
+                account.setRequestHash(requestHash);
+                return new AccountSaveOutcome(accountRepository.saveAndFlush(account), true);
             });
         } catch (DataIntegrityViolationException dupEx) {
-            Account existing = accountRepository.findByAccountNo(trimmedAccountNo)
-                    .orElseThrow(() -> dupEx);
-            verifySameTenant(existing, trimmedTenantId);
-            created = existing;
+            if (idem != null) {
+                Optional<Account> byIdem = accountRepository.findByIdempotencyKey(idem);
+                if (byIdem.isPresent()) {
+                    verifyAccountIdempotencyHash(byIdem.get(), idem, requestHash);
+                    metrics.recordIdempotentHit();
+                    outcome = new AccountSaveOutcome(byIdem.get(), false);
+                } else {
+                    Account existing = accountRepository.findByAccountNo(trimmedAccountNo)
+                            .orElseThrow(() -> dupEx);
+                    verifySameTenant(existing, trimmedTenantId);
+                    outcome = new AccountSaveOutcome(existing, false);
+                }
+            } else {
+                Account existing = accountRepository.findByAccountNo(trimmedAccountNo)
+                        .orElseThrow(() -> dupEx);
+                verifySameTenant(existing, trimmedTenantId);
+                outcome = new AccountSaveOutcome(existing, false);
+            }
         }
 
+        Account saved = outcome.account();
         try {
-            redisCache.initAccountBalance(created.getId(), created.getAvailableBalance());
+            redisCache.initAccountBalance(saved.getId(), saved.getAvailableBalance());
         } catch (Exception ex) {
             log.warn("Post-commit Redis initAccountBalance failed for account {}: {}",
-                    created.getId(), ex.getMessage());
+                    saved.getId(), ex.getMessage());
             metrics.recordRedisSyncError();
         }
-        return toAccountResponse(created);
+        return new AccountCreationResult(toAccountResponse(saved), outcome.created());
+    }
+
+    private static void verifyAccountIdempotencyHash(Account existing, String idem, String requestHash) {
+        if (existing.getRequestHash() != null && !existing.getRequestHash().equals(requestHash)) {
+            throw new IdempotencyConflictException(
+                    "Idempotency-Key '" + idem + "' was already used with a different account creation payload");
+        }
     }
 
     private static void verifySameTenant(Account existing, String requestedTenantId) {
@@ -185,13 +231,11 @@ public class LedgerCoreService {
                 TransactionResponse.class,
                 () -> {
                     Account user = loadActiveAccount(req.accountId());
-                    Account clearing = loadSystemAccount(clearingAccountNoFor(user.getId()));
+                    Account clearing = loadSystemAccountForUpdate(clearingAccountNoFor(user.getId()));
 
                     clearing.setAvailableBalance(Math.subtractExact(clearing.getAvailableBalance(), req.amount()));
                     user.setAvailableBalance(Math.addExact(user.getAvailableBalance(), req.amount()));
-                    // Strict id ASC lock order: clearing (1..16) before user (>32)
-                    accountRepository.saveAndFlush(clearing);
-                    accountRepository.saveAndFlush(user);
+                    saveAccountsInIdOrder(clearing, user);
 
                     String txNo = generateNo("TX");
                     LedgerTransaction tx = new LedgerTransaction(
@@ -248,13 +292,11 @@ public class LedgerCoreService {
                         throw new InsufficientFundsException(
                                 "Insufficient available balance: " + user.getAvailableBalance() + " < " + req.amount());
                     }
-                    Account revenue = loadSystemAccount(revenueAccountNoFor(user.getId()));
+                    Account revenue = loadSystemAccountForUpdate(revenueAccountNoFor(user.getId()));
 
                     revenue.setAvailableBalance(Math.addExact(revenue.getAvailableBalance(), req.amount()));
                     user.setAvailableBalance(Math.subtractExact(user.getAvailableBalance(), req.amount()));
-                    // Strict id ASC lock order: revenue (17..32) BEFORE user (>32) to eliminate AB-BA deadlocks
-                    accountRepository.saveAndFlush(revenue);
-                    accountRepository.saveAndFlush(user);
+                    saveAccountsInIdOrder(revenue, user);
 
                     String txNo = generateNo("TX");
                     LedgerTransaction tx = new LedgerTransaction(
@@ -305,7 +347,8 @@ public class LedgerCoreService {
         } else {
             ttl = req.ttlSeconds();
         }
-        String requestHash = computeRequestHash("HOLD", req.accountId(), req.amount(), req.referenceId());
+        String holdTargetRef = (req.referenceId() == null ? "" : req.referenceId().trim()) + "|ttl=" + ttl;
+        String requestHash = computeRequestHash("HOLD", req.accountId(), req.amount(), holdTargetRef);
 
         return executeWithCasAndIdempotency(
                 req.accountId(),
@@ -406,7 +449,7 @@ public class LedgerCoreService {
                     if (user.getFrozenBalance() < original) {
                         throw new InvalidStateTransitionException("Corrupted frozen balance on account " + user.getId());
                     }
-                    Account revenue = loadSystemAccount(revenueAccountNoFor(user.getId()));
+                    Account revenue = loadSystemAccountForUpdate(revenueAccountNoFor(user.getId()));
 
                     revenue.setAvailableBalance(Math.addExact(revenue.getAvailableBalance(), captureAmt));
                     user.setFrozenBalance(Math.subtractExact(user.getFrozenBalance(), original));
@@ -418,9 +461,7 @@ public class LedgerCoreService {
                     hold.setReleasedAmount(surplusRefund);
                     hold.setStatus(HoldStatus.CAPTURED);
 
-                    // Strict id ASC lock order: revenue (17..32) BEFORE user (>32)
-                    accountRepository.saveAndFlush(revenue);
-                    accountRepository.saveAndFlush(user);
+                    saveAccountsInIdOrder(revenue, user);
                     holdRepository.saveAndFlush(hold);
 
                     String txNo = generateNo("TX");
@@ -581,7 +622,7 @@ public class LedgerCoreService {
                     }
 
                     Account user = loadActiveAccount(orig.getAccountId());
-                    Account revenue = loadSystemAccount(revenueAccountNoFor(user.getId()));
+                    Account revenue = loadSystemAccountForUpdate(revenueAccountNoFor(user.getId()));
                     if (revenue.getAvailableBalance() < req.refundAmount()) {
                         throw new InsufficientFundsException("Platform revenue balance insufficient for refund");
                     }
@@ -593,9 +634,7 @@ public class LedgerCoreService {
                         orig.setStatus("REVERSED");
                     }
 
-                    // Strict id ASC lock order: revenue (17..32) BEFORE user (>32)
-                    accountRepository.saveAndFlush(revenue);
-                    accountRepository.saveAndFlush(user);
+                    saveAccountsInIdOrder(revenue, user);
                     txRepository.saveAndFlush(orig);
 
                     String txNo = generateNo("TX");
@@ -822,9 +861,28 @@ public class LedgerCoreService {
         return account;
     }
 
-    private Account loadSystemAccount(String accountNo) {
-        return accountRepository.findByAccountNo(accountNo)
+    /**
+     * Pessimistically lock the 1/16 sharded system counterparty account in InnoDB so
+     * concurrent transactions sharing the same shard serialize cleanly without triggering
+     * 60x @Version CAS rollback storms, while preserving exact LedgerEntry.balance_after auditability.
+     */
+    private Account loadSystemAccountForUpdate(String accountNo) {
+        return accountRepository.findByAccountNoForUpdate(accountNo)
                 .orElseThrow(() -> new IllegalStateException("Missing system account: " + accountNo));
+    }
+
+    /**
+     * Flush two accounts dynamically in strict account_id ASC order to eliminate InnoDB AB-BA deadlocks
+     * regardless of ID assignment order.
+     */
+    private void saveAccountsInIdOrder(Account first, Account second) {
+        if (first.getId() <= second.getId()) {
+            accountRepository.saveAndFlush(first);
+            accountRepository.saveAndFlush(second);
+        } else {
+            accountRepository.saveAndFlush(second);
+            accountRepository.saveAndFlush(first);
+        }
     }
 
     private static void registerAfterCommit(Runnable action) {

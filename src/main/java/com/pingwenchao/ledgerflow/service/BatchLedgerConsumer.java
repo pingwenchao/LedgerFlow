@@ -12,6 +12,7 @@ import com.pingwenchao.ledgerflow.domain.LedgerTransaction;
 import com.pingwenchao.ledgerflow.domain.TxType;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.TransactionResponse;
 import com.pingwenchao.ledgerflow.dto.MicroChargeEvent;
+import com.pingwenchao.ledgerflow.exception.NonRetryablePoisonRecordException;
 import com.pingwenchao.ledgerflow.repository.AccountRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerEntryRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerTransactionRepository;
@@ -20,6 +21,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,6 +44,7 @@ public class BatchLedgerConsumer {
     private final AccountRepository accountRepository;
     private final LedgerTransactionRepository txRepository;
     private final LedgerEntryRepository entryRepository;
+    private final RedisBalanceCacheService redisCache;
     private final LedgerMetrics metrics;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate requiresNewTx;
@@ -51,12 +54,14 @@ public class BatchLedgerConsumer {
             AccountRepository accountRepository,
             LedgerTransactionRepository txRepository,
             LedgerEntryRepository entryRepository,
+            RedisBalanceCacheService redisCache,
             LedgerMetrics metrics,
             ObjectMapper objectMapper,
             PlatformTransactionManager txManager) {
         this.accountRepository = accountRepository;
         this.txRepository = txRepository;
         this.entryRepository = entryRepository;
+        this.redisCache = redisCache;
         this.metrics = metrics;
         this.objectMapper = objectMapper;
         this.requiresNewTx = new TransactionTemplate(txManager);
@@ -89,9 +94,9 @@ public class BatchLedgerConsumer {
 
         // Locate the first structurally invalid / poison record in Kafka offset order.
         // If a valid prefix precedes it, commit the prefix in its own DB transaction FIRST,
-        // then throw BatchListenerFailedException(msg, poisonIdx) so Spring Kafka commits
-        // offsets [0..poisonIdx-1], retries and DLQs ONLY the single poison record, and
-        // re-delivers [poisonIdx+1..N-1] cleanly without dropping healthy sibling events!
+        // then throw BatchListenerFailedException wrapping NonRetryablePoisonRecordException so
+        // Spring Kafka commits offsets [0..poisonIdx-1], routes ONLY the poison record straight
+        // to DLQ without wasting retries, and re-delivers [poisonIdx+1..N-1] cleanly!
         int poisonIdx = -1;
         for (int i = 0; i < events.size(); i++) {
             if (isStructurallyInvalid(events.get(i))) {
@@ -102,38 +107,62 @@ public class BatchLedgerConsumer {
 
         if (poisonIdx == 0) {
             MicroChargeEvent bad = events.get(0);
-            throw new BatchListenerFailedException(
-                    "Poison micro-charge event rejected: " + (bad != null ? bad.txNo() : "null"), 0);
+            String msg = "Poison micro-charge event rejected: " + (bad != null ? bad.txNo() : "null");
+            throw new BatchListenerFailedException(msg, new NonRetryablePoisonRecordException(msg), 0);
         }
 
         List<MicroChargeEvent> validSlice = poisonIdx > 0 ? events.subList(0, poisonIdx) : events;
         try {
-            Integer persisted = requiresNewTx.execute(status -> persistValidBatch(validSlice));
-            recordCommittedMetrics(persisted != null ? persisted : 0);
+            BatchPersistResult result = requiresNewTx.execute(status -> persistValidBatch(validSlice));
+            handlePostCommit(result);
         } catch (BadRecordAtIndexException badRec) {
             int failedIdx = badRec.getBatchIndex();
             if (failedIdx > 0) {
-                Integer prefixPersisted = requiresNewTx.execute(
+                BatchPersistResult prefixResult = requiresNewTx.execute(
                         status -> persistValidBatch(validSlice.subList(0, failedIdx)));
-                recordCommittedMetrics(prefixPersisted != null ? prefixPersisted : 0);
+                handlePostCommit(prefixResult);
             }
             throw new BatchListenerFailedException(badRec.getMessage(), failedIdx);
         }
 
         if (poisonIdx > 0) {
             MicroChargeEvent bad = events.get(poisonIdx);
-            throw new BatchListenerFailedException(
-                    "Poison micro-charge event rejected: " + (bad != null ? bad.txNo() : "null"), poisonIdx);
+            String msg = "Poison micro-charge event rejected: " + (bad != null ? bad.txNo() : "null");
+            throw new BatchListenerFailedException(msg, new NonRetryablePoisonRecordException(msg), poisonIdx);
         }
     }
 
-    private void recordCommittedMetrics(int count) {
-        for (int i = 0; i < count; i++) {
+    private record BatchPersistResult(int persistedCount, List<MicroChargeEvent> expiredIdemReDeductions) {
+    }
+
+    private void handlePostCommit(BatchPersistResult result) {
+        if (result == null) {
+            return;
+        }
+        for (int i = 0; i < result.persistedCount(); i++) {
             metrics.recordTx(TxType.MICRO_CHARGE.name());
         }
+        // Compensate Redis pre-deductions caused by expired Redis idempotency keys (where DB already
+        // holds an earlier transaction under the same (account_id, idempotency_key) with a DIFFERENT txNo).
+        // Exact Kafka redeliveries (same txNo) are NOT in this list and leave Redis untouched.
+        for (MicroChargeEvent dupEv : result.expiredIdemReDeductions()) {
+            try {
+                String requestHash = LedgerCoreService.computeRequestHash(
+                        "MICRO_CHARGE", dupEv.accountId(), dupEv.amount(), dupEv.referenceId());
+                redisCache.rollbackPreDeduct(
+                        dupEv.accountId(), dupEv.idempotencyKey(), dupEv.amount(), dupEv.txNo(), requestHash);
+                metrics.recordMicroChargeRollback();
+                log.warn("Compensated post-TTL duplicate Redis pre-deduction for account={}, idemKey={}, newTxNo={}",
+                        dupEv.accountId(), dupEv.idempotencyKey(), dupEv.txNo());
+            } catch (Exception ex) {
+                log.warn("Failed to compensate post-TTL duplicate Redis pre-deduction for tx {}: {}",
+                        dupEv.txNo(), ex.getMessage());
+                metrics.recordRedisSyncError();
+            }
+        }
     }
 
-    private int persistValidBatch(List<MicroChargeEvent> events) {
+    private BatchPersistResult persistValidBatch(List<MicroChargeEvent> events) {
         // Collect all user account IDs + their corresponding sharded revenue account IDs as scalar IDs
         // (never loading unlocked entities into Hibernate L1 cache!) and lock strictly in account_id ASC order!
         Set<Long> lockIds = new TreeSet<>();
@@ -156,6 +185,7 @@ public class BatchLedgerConsumer {
         // failure pinpoints the exact lowest offset index for prefix-commit + single-record DLQ isolation.
         Set<String> seenInBatch = new HashSet<>();
         List<LedgerEntry> entriesToSave = new ArrayList<>(events.size() * 2);
+        List<MicroChargeEvent> expiredIdemReDeductions = new ArrayList<>();
         int persistedCount = 0;
 
         for (int i = 0; i < events.size(); i++) {
@@ -164,9 +194,19 @@ public class BatchLedgerConsumer {
             if (!seenInBatch.add(dedupKey)) {
                 continue;
             }
-            if (txRepository.findByAccountIdAndIdempotencyKey(ev.accountId(), ev.idempotencyKey()).isPresent()) {
-                log.debug("Skipping duplicate Kafka micro-charge delivery for ({}, {})",
-                        ev.accountId(), ev.idempotencyKey());
+            Optional<LedgerTransaction> existingOpt =
+                    txRepository.findByAccountIdAndIdempotencyKey(ev.accountId(), ev.idempotencyKey());
+            if (existingOpt.isPresent()) {
+                LedgerTransaction existing = existingOpt.get();
+                if (!existing.getTxNo().equals(ev.txNo())) {
+                    // Distinct txNo with already-persisted (account_id, idempotency_key): Redis idempotency
+                    // key had expired (e.g. >24h) while balance remained cached, causing a second Redis
+                    // pre-deduction. Schedule post-commit Redis compensation!
+                    expiredIdemReDeductions.add(ev);
+                } else {
+                    log.debug("Skipping duplicate Kafka micro-charge redelivery for ({}, {})",
+                            ev.accountId(), ev.idempotencyKey());
+                }
                 continue;
             }
 
@@ -223,7 +263,7 @@ public class BatchLedgerConsumer {
             accountRepository.flush();
             entryRepository.flush();
         }
-        return persistedCount;
+        return new BatchPersistResult(persistedCount, expiredIdemReDeductions);
     }
 
     private String toJson(Object obj) {

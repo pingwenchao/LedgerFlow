@@ -4,7 +4,7 @@
 -- KEYS[1]: balance key, e.g. ledger:bal:{accountId}
 -- ARGV[1]: expected drifted balance observed during reconciliation
 -- ARGV[2]: authoritative MySQL balance to sync
--- ARGV[3]: TTL in seconds (e.g. 604800 = 7 days)
+-- ARGV[3]: TTL in seconds (aligned with idempotency TTL, e.g. 86400 = 24 hours)
 -- Return: 1 if swapped, 0 if key absent or modified concurrently
 
 local current = redis.call('GET', KEYS[1])

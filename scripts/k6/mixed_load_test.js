@@ -145,13 +145,13 @@ export function runMicroBilling(data) {
   const accountId = accounts[(__VU * 13 + __ITER) % accounts.length];
 
   if (lastMicroReplay !== null && __ITER % 8 === 0) {
-    // 12.5% intentional duplicate Idempotency-Key replay
+    // 12.5% intentional duplicate Idempotency-Key replay (identical payload -> 200 idempotentReplay === true)
     const res = http.post(
       `${BASE_URL}/api/v1/charges/micro`,
       JSON.stringify({
         accountId: lastMicroReplay.accountId,
         amount: lastMicroReplay.amount,
-        referenceId: "K6_REPLAY",
+        referenceId: lastMicroReplay.referenceId,
       }),
       jsonHeaders(lastMicroReplay.idemKey)
     );
@@ -168,15 +168,16 @@ export function runMicroBilling(data) {
 
   const idemKey = uuid("m");
   const amount = 10;
+  const referenceId = "API_TOKEN_USAGE";
   const res = http.post(
     `${BASE_URL}/api/v1/charges/micro`,
-    JSON.stringify({ accountId, amount, referenceId: "API_TOKEN_USAGE" }),
+    JSON.stringify({ accountId, amount, referenceId }),
     jsonHeaders(idemKey)
   );
   microLatency.add(res.timings.duration);
   if (check(res, { "micro-charge 200": (r) => r.status === 200 })) {
     opsMicro.add(1);
-    lastMicroReplay = { accountId, amount, idemKey };
+    lastMicroReplay = { accountId, amount, idemKey, referenceId };
   }
 }
 

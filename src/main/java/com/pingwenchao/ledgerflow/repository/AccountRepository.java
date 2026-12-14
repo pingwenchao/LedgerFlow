@@ -17,6 +17,12 @@ public interface AccountRepository extends JpaRepository<Account, Long> {
 
     Optional<Account> findByAccountNo(String accountNo);
 
+    Optional<Account> findByIdempotencyKey(String idempotencyKey);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT a FROM Account a WHERE a.accountNo = :accountNo")
+    Optional<Account> findByAccountNoForUpdate(@Param("accountNo") String accountNo);
+
     Page<Account> findByAccountTypeOrderByIdAsc(AccountType accountType, Pageable pageable);
 
     @Query("SELECT a.id FROM Account a WHERE a.accountNo = :accountNo")

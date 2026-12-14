@@ -8,7 +8,7 @@ on:
 
 jobs:
   testcontainers-suite:
-    name: Build & 77 Testcontainers Integration Tests (Java 17 · MySQL 8 · Redis 7 · Kafka)
+    name: Build & 84 Testcontainers Integration Tests (Java 17 · MySQL 8 · Redis 7 · Kafka)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -25,7 +25,7 @@ jobs:
       - name: Make mvnw executable
         run: chmod +x mvnw
 
-      - name: Run all 77 Testcontainers integration tests
+      - name: Run all 84 Testcontainers integration tests
         run: ./mvnw -B verify
 
   docker-build-check:

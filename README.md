@@ -3,11 +3,11 @@
 [![LedgerFlow CI](https://github.com/pingwenchao/LedgerFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/pingwenchao/LedgerFlow/actions/workflows/ci.yml)
 ![Java 17](https://img.shields.io/badge/Java-17-ED8B00?logo=openjdk&logoColor=white)
 ![Spring Boot 3.4](https://img.shields.io/badge/Spring_Boot-3.4.1-6DB33F?logo=springboot&logoColor=white)
-![Testcontainers](https://img.shields.io/badge/Testcontainers-77%2F77_Passing-2496ED?logo=docker&logoColor=white)
+![Testcontainers](https://img.shields.io/badge/Testcontainers-84%2F84_Passing-2496ED?logo=docker&logoColor=white)
 ![k6 Benchmark](https://img.shields.io/badge/k6_Benchmark-8%2C601.33_TPS_%7C_P99_30.75ms-7D64FF?logo=k6&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> Production-grade billing and double-entry accounting engine built with **Java 17**, **Spring Boot 3**, **MySQL 8.0**, **Redis 7 (Atomic Lua)**, **Apache Kafka (KRaft Batched Persistence)**, **Testcontainers (77 Concurrent Race, Chaos & HTTP Contract Tests)**, **`k6` 60s / 200-VU Load Benchmarking**, **Interactive OpenAPI / Swagger UI**, and **Micrometer / Prometheus / Pre-Provisioned Grafana Dashboard**.
+> Production-grade billing and double-entry accounting engine built with **Java 17**, **Spring Boot 3**, **MySQL 8.0**, **Redis 7 (Atomic Lua)**, **Apache Kafka (KRaft Batched Persistence)**, **Testcontainers (84 Concurrent Race, Chaos & HTTP Contract Tests)**, **`k6` 60s / 200-VU Load Benchmarking**, **Interactive OpenAPI / Swagger UI**, and **Micrometer / Prometheus / Pre-Provisioned Grafana Dashboard**.
 >
 > For deep-dive architecture decisions (cross-path double-spend isolation, bounded Kafka ack vs. Outbox, 16-way sharded counterparties, and CAS Redis drift repair), see [`DESIGN_TRADEOFFS.md`](DESIGN_TRADEOFFS.md).
 
@@ -108,19 +108,19 @@ Interactive Swagger UI is served at **`http://localhost:8080/swagger-ui.html`** 
 
 ---
 
-## 77 Testcontainers Multi-Threaded Integration Tests
+## 84 Testcontainers Multi-Threaded Integration Tests
 
-All **77 integration tests** run against real Docker **MySQL 8.0**, **Redis 7**, and **Apache Kafka 3.8 (KRaft)** containers via `./mvnw test`:
+All **84 integration tests** run against real Docker **MySQL 8.0**, **Redis 7**, and **Apache Kafka 3.8 (KRaft)** containers via `./mvnw test`:
 
 | Test Suite | Tests | Key Verified Invariants |
 | :--- | :---: | :--- |
 | `DoubleEntryLedgerTest` | **16** | Deposit, Hold, full/partial Capture 3-line balance, Release, cumulative Refund guard, negative/zero rejection, global zero-sum, system account isolation, currency & cross-tenant conflict guard, expired hold capture rejection, TTL bounds |
-| `IdempotencyIntegrationTest` | **13** | Sequential replay across all ops, **50-thread concurrent same-key race**, cross-account key isolation, missing header `400`, **SHA-256 payload mismatch & cross-endpoint reuse `409 Conflict`** (Path A & Path B), Path B original amount replay |
+| `IdempotencyIntegrationTest` | **14** | Sequential replay across all ops, **50-thread concurrent same-key race**, cross-account key isolation, missing header `400`, **SHA-256 payload mismatch (including Hold TTL mismatch) & cross-endpoint reuse `409 Conflict`** (Path A & Path B), Path B original amount replay |
 | `ConcurrencyOverdraftTest` | **12** | **100-thread race on 1,000 CNY @ 50 CNY each (exact 20 succeed, 80 rejected, 0 overdraft)**, row-locked Capture-vs-Release mutex, 40-thread refund race, 60-thread hotspot stress |
-| `HotAccountKafkaFlowTest` | **16** | **80-thread Redis Lua race**, **cross-path Path A + Path B zero double-spend** (both in-flight & 40-thread concurrent race), cache-miss DB warm-up, post-eviction deposit safety, duplicate Kafka batch dedup, `account_id ASC` deadlock-free locking, **real async broker failure sync Lua rollback (`503`)**, **deterministic single-batch poison & DB-underflow DLQ isolation without dropping healthy siblings** |
-| `ReconciliationEngineTest` | **14** | Clean T+0 recon, SQL-tampered `AVAILABLE`/`FROZEN` anomaly detection, **live recompute compensation preserving post-detection deposits**, `OPEN` anomaly deduplication, row-locked idempotent compensation + Redis sync, **2-pass CAS Redis drift self-healing (`kill -9`)** without clobbering concurrent traffic, transient Kafka lag non-interference, expired Hold sweeper, Prometheus metrics |
-| `HttpApiContractTest` | **6** | End-to-end `TestRestTemplate` contract tests: malformed JSON `400`, invalid currency & `@Max`/`@Size` validation `400`, Path A/B idempotency `409`, system account `409`, Path B original-amount replay, live `/v3/api-docs` & `/swagger-ui/index.html` `200` |
-| **Total** | **77** | **100% Real Containers · 0 Mocks for Storage/Queue** |
+| `HotAccountKafkaFlowTest` | **18** | **80-thread Redis Lua race**, **cross-path Path A + Path B zero double-spend** (both in-flight & 40-thread concurrent race), cache-miss DB warm-up, post-eviction deposit safety, duplicate Kafka batch dedup, `account_id ASC` deadlock-free locking, **definite broker failure sync Lua rollback (`503`)**, **ambiguous Kafka timeout `UNCERTAIN` state machine + safe retry recovery**, **post-TTL re-deduction Redis compensation & `{accountId}` cluster hash tags**, **deterministic single-batch poison (zero-retry DLQ) & DB-underflow DLQ isolation without dropping healthy siblings** |
+| `ReconciliationEngineTest` | **16** | Clean T+0 recon (`REPEATABLE READ` snapshot), SQL-tampered `AVAILABLE`/`FROZEN` anomaly detection, **live recompute compensation preserving post-detection deposits**, **`liveDiff == 0` clean `RESOLVED` transition without fake 1-cent adjustment**, **multi-instance Redis distributed lock (`409 RECONCILIATION_IN_PROGRESS`) & DB-level `uk_recon_open_anomaly` uniqueness**, row-locked idempotent compensation + Redis sync, **2-pass CAS Redis drift self-healing (`kill -9`)** without clobbering concurrent traffic, transient Kafka lag non-interference, expired Hold sweeper, Prometheus metrics |
+| `HttpApiContractTest` | **8** | End-to-end `TestRestTemplate` contract tests: malformed JSON `400`, invalid currency & `@Max`/`@Size` validation `400`, Path A/B idempotency `409`, **`POST /api/v1/accounts` true `Idempotency-Key` (`201` -> `200` replay -> `409` mismatch)**, **complete `GlobalExceptionHandler` envelopes (`400` type mismatch, `404`, `405`, `415`)**, system account `409`, Path B original-amount replay, live `/v3/api-docs` & `/swagger-ui/index.html` `200` |
+| **Total** | **84** | **100% Real Containers · 0 Mocks for Storage/Queue** |
 
 ---
 
@@ -139,7 +139,7 @@ docker compose up --build -d
 - Prometheus UI: `http://localhost:9090`
 - Pre-Provisioned Grafana Dashboard: `http://localhost:3001` (auto-loads **LedgerFlow — Real-Time Billing TPS, P99 & Zero-Loss Reconciliation** with Prometheus datasource configured; login `admin` / `admin` or anonymous Viewer)
 
-### 2. Run All 77 Testcontainers Integration Tests
+### 2. Run All 84 Testcontainers Integration Tests
 
 ```bash
 ./mvnw -B test

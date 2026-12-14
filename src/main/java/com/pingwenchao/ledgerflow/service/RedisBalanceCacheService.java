@@ -21,7 +21,11 @@ public class RedisBalanceCacheService {
     public static final long RESERVE_NOT_CACHED = 0L;
     public static final long RESERVE_INSUFFICIENT = -1L;
 
-    private static final Duration BALANCE_CACHE_TTL = Duration.ofDays(7);
+    public static final String UNCERTAIN_PREFIX = "UNCERTAIN|";
+    public static final String RECON_LOCK_KEY = "ledger:recon:lock";
+    public static final String RECON_SUSPECTED_DRIFT_KEY = "ledger:recon:suspected_drift";
+
+    private static final Duration SUSPECTED_DRIFT_TTL = Duration.ofHours(24);
 
     private final StringRedisTemplate redisTemplate;
     @SuppressWarnings("rawtypes")
@@ -33,6 +37,7 @@ public class RedisBalanceCacheService {
     @SuppressWarnings("rawtypes")
     private final DefaultRedisScript<List> reserveIfCachedScript;
     private final DefaultRedisScript<Long> casSyncBalanceScript;
+    private final DefaultRedisScript<Long> releaseLockScript;
     private final LedgerProperties props;
 
     public record PreDeductResult(
@@ -40,7 +45,8 @@ public class RedisBalanceCacheService {
             long remainingBalance,
             String txNo,
             long storedAmount,
-            String storedHash) {
+            String storedHash,
+            boolean uncertain) {
     }
 
     public record ReserveResult(long code, long balance) {
@@ -54,6 +60,7 @@ public class RedisBalanceCacheService {
             @Qualifier("applyDeltaIfCachedRedisScript") DefaultRedisScript<List> applyDeltaScript,
             @Qualifier("reserveIfCachedRedisScript") DefaultRedisScript<List> reserveIfCachedScript,
             @Qualifier("casSyncBalanceRedisScript") DefaultRedisScript<Long> casSyncBalanceScript,
+            @Qualifier("releaseLockRedisScript") DefaultRedisScript<Long> releaseLockScript,
             LedgerProperties props) {
         this.redisTemplate = redisTemplate;
         this.preDeductScript = preDeductScript;
@@ -61,33 +68,49 @@ public class RedisBalanceCacheService {
         this.applyDeltaScript = applyDeltaScript;
         this.reserveIfCachedScript = reserveIfCachedScript;
         this.casSyncBalanceScript = casSyncBalanceScript;
+        this.releaseLockScript = releaseLockScript;
         this.props = props;
     }
 
+    /**
+     * Redis Cluster hash-tagged balance key ensuring balance & idempotency keys for the
+     * same account always hash to the identical Redis Cluster slot for atomic multi-key Lua.
+     */
     public static String balanceKey(Long accountId) {
-        return "ledger:bal:" + accountId;
+        return "ledger:bal:{" + accountId + "}";
     }
 
+    /**
+     * Redis Cluster hash-tagged idempotency key co-located in the same hash slot as balanceKey(accountId).
+     */
     public static String idempotencyKey(Long accountId, String idemKey) {
-        return "ledger:idem:" + accountId + ":" + idemKey;
+        return "ledger:idem:{" + accountId + "}:" + idemKey;
     }
 
     public static String encodeIdemPayload(String txNo, long amount, String requestHash) {
         return txNo + "|" + amount + "|" + (requestHash != null ? requestHash : "");
     }
 
+    public static String encodeUncertainPayload(String txNo, long amount, String requestHash) {
+        return UNCERTAIN_PREFIX + encodeIdemPayload(txNo, amount, requestHash);
+    }
+
+    private Duration balanceCacheTtl() {
+        return Duration.ofSeconds(props.getIdempotencyTtlSeconds());
+    }
+
     public void initAccountBalance(Long accountId, long initialBalance) {
         redisTemplate.opsForValue().setIfAbsent(
                 balanceKey(accountId),
                 Long.toString(initialBalance),
-                BALANCE_CACHE_TTL);
+                balanceCacheTtl());
     }
 
     public void warmBalanceIfAbsent(Long accountId, long dbAvailableBalance) {
         redisTemplate.opsForValue().setIfAbsent(
                 balanceKey(accountId),
                 Long.toString(dbAvailableBalance),
-                BALANCE_CACHE_TTL);
+                balanceCacheTtl());
     }
 
     public Optional<Long> getCachedBalance(Long accountId) {
@@ -112,7 +135,7 @@ public class RedisBalanceCacheService {
                 List.of(balanceKey(accountId)),
                 Long.toString(expectedDrifted),
                 Long.toString(authoritativeBalance),
-                Long.toString(BALANCE_CACHE_TTL.toSeconds()));
+                Long.toString(balanceCacheTtl().toSeconds()));
         return Long.valueOf(1L).equals(swapped);
     }
 
@@ -123,7 +146,7 @@ public class RedisBalanceCacheService {
         redisTemplate.opsForValue().setIfPresent(
                 balanceKey(accountId),
                 Long.toString(dbAvailableBalance),
-                BALANCE_CACHE_TTL);
+                balanceCacheTtl());
     }
 
     /**
@@ -165,12 +188,15 @@ public class RedisBalanceCacheService {
             String candidateTxNo,
             String requestHash) {
         String encodedPayload = encodeIdemPayload(candidateTxNo, amount, requestHash);
+        long idemTtlSec = props.getIdempotencyTtlSeconds();
+        long balTtlSec = balanceCacheTtl().toSeconds();
         List<?> raw = redisTemplate.execute(
                 preDeductScript,
                 List.of(balanceKey(accountId), idempotencyKey(accountId, idemKey)),
                 Long.toString(amount),
-                Long.toString(props.getIdempotencyTtlSeconds()),
-                encodedPayload);
+                Long.toString(idemTtlSec),
+                encodedPayload,
+                Long.toString(balTtlSec));
         if (raw == null || raw.size() < 3) {
             throw new IllegalStateException("Unexpected null response from pre_deduct.lua");
         }
@@ -179,14 +205,40 @@ public class RedisBalanceCacheService {
         String payload = raw.get(2) != null ? String.valueOf(raw.get(2)) : "";
 
         if (code == CODE_SUCCESS || code == CODE_DUPLICATE) {
-            String[] parts = payload.split("\\|", 3);
+            boolean isUncertain = payload.startsWith(UNCERTAIN_PREFIX);
+            String normalized = isUncertain ? payload.substring(UNCERTAIN_PREFIX.length()) : payload;
+            String[] parts = normalized.split("\\|", 3);
             if (parts.length == 3) {
                 long storedAmt = Long.parseLong(parts[1]);
-                return new PreDeductResult(code, remaining, parts[0], storedAmt, parts[2]);
+                return new PreDeductResult(code, remaining, parts[0], storedAmt, parts[2], isUncertain);
             }
-            return new PreDeductResult(code, remaining, payload, amount, null);
+            return new PreDeductResult(code, remaining, normalized, amount, null, isUncertain);
         }
-        return new PreDeductResult(code, remaining, "", 0L, null);
+        return new PreDeductResult(code, remaining, "", 0L, null, false);
+    }
+
+    public void markIdemUncertain(
+            Long accountId,
+            String idemKey,
+            String txNo,
+            long amount,
+            String requestHash) {
+        redisTemplate.opsForValue().set(
+                idempotencyKey(accountId, idemKey),
+                encodeUncertainPayload(txNo, amount, requestHash),
+                Duration.ofSeconds(props.getIdempotencyTtlSeconds()));
+    }
+
+    public void promoteUncertainIdem(
+            Long accountId,
+            String idemKey,
+            String txNo,
+            long amount,
+            String requestHash) {
+        redisTemplate.opsForValue().set(
+                idempotencyKey(accountId, idemKey),
+                encodeIdemPayload(txNo, amount, requestHash),
+                Duration.ofSeconds(props.getIdempotencyTtlSeconds()));
     }
 
     public void rollbackPreDeduct(
@@ -201,5 +253,36 @@ public class RedisBalanceCacheService {
                 List.of(balanceKey(accountId), idempotencyKey(accountId, idemKey)),
                 Long.toString(amount),
                 expectedPayload);
+    }
+
+    public boolean acquireLock(String key, String owner, long ttlMs) {
+        Boolean acquired = redisTemplate.opsForValue().setIfAbsent(key, owner, Duration.ofMillis(ttlMs));
+        return Boolean.TRUE.equals(acquired);
+    }
+
+    public boolean releaseLock(String key, String owner) {
+        Long released = redisTemplate.execute(releaseLockScript, List.of(key), owner);
+        return Long.valueOf(1L).equals(released);
+    }
+
+    public Optional<Long> getSuspectedRedisDrift(Long accountId) {
+        Object raw = redisTemplate.opsForHash().get(RECON_SUSPECTED_DRIFT_KEY, String.valueOf(accountId));
+        if (raw == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Long.parseLong(String.valueOf(raw).trim()));
+        } catch (NumberFormatException ex) {
+            return Optional.empty();
+        }
+    }
+
+    public void putSuspectedRedisDrift(Long accountId, long drift) {
+        redisTemplate.opsForHash().put(RECON_SUSPECTED_DRIFT_KEY, String.valueOf(accountId), Long.toString(drift));
+        redisTemplate.expire(RECON_SUSPECTED_DRIFT_KEY, SUSPECTED_DRIFT_TTL);
+    }
+
+    public void clearSuspectedRedisDrift(Long accountId) {
+        redisTemplate.opsForHash().delete(RECON_SUSPECTED_DRIFT_KEY, String.valueOf(accountId));
     }
 }

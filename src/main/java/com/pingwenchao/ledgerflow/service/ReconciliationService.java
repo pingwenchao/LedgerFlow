@@ -12,6 +12,7 @@ import com.pingwenchao.ledgerflow.dto.ApiDtos.AnomalyItem;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.ReconciliationReportResponse;
 import com.pingwenchao.ledgerflow.exception.IdempotencyConflictException;
 import com.pingwenchao.ledgerflow.exception.InvalidStateTransitionException;
+import com.pingwenchao.ledgerflow.exception.LedgerException;
 import com.pingwenchao.ledgerflow.exception.ResourceNotFoundException;
 import com.pingwenchao.ledgerflow.repository.AccountRepository;
 import com.pingwenchao.ledgerflow.repository.LedgerEntryRepository;
@@ -21,16 +22,18 @@ import com.pingwenchao.ledgerflow.repository.ReconciliationAnomalyRepository;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -41,6 +44,7 @@ public class ReconciliationService {
 
     private static final Logger log = LoggerFactory.getLogger(ReconciliationService.class);
     private static final int REDIS_RECON_PAGE_SIZE = 200;
+    private static final long RECON_LOCK_TTL_MS = 120_000L;
 
     private final AccountRepository accountRepository;
     private final LedgerTransactionRepository txRepository;
@@ -48,15 +52,8 @@ public class ReconciliationService {
     private final ReconciliationAnomalyRepository anomalyRepository;
     private final RedisBalanceCacheService redisCache;
     private final LedgerMetrics metrics;
-    private final TransactionTemplate txTemplate;
-
-    /**
-     * Two-consecutive-run confirmation map (accountId -> observed redis - mysql diff)
-     * so transient in-flight Kafka lag is NEVER falsely treated as cache corruption,
-     * while persistent drift (e.g., process kill -9 between Redis Lua and Kafka send)
-     * is automatically detected and CAS-repaired on the second consecutive run.
-     */
-    private final Map<Long, Long> suspectedRedisDrift = new ConcurrentHashMap<>();
+    private final TransactionTemplate readOnlyReconTx;
+    private final TransactionTemplate writeReconTx;
 
     public ReconciliationService(
             AccountRepository accountRepository,
@@ -72,65 +69,130 @@ public class ReconciliationService {
         this.anomalyRepository = anomalyRepository;
         this.redisCache = redisCache;
         this.metrics = metrics;
-        this.txTemplate = new TransactionTemplate(txManager);
+
+        this.readOnlyReconTx = new TransactionTemplate(txManager);
+        this.readOnlyReconTx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        this.readOnlyReconTx.setReadOnly(true);
+
+        this.writeReconTx = new TransactionTemplate(txManager);
+        this.writeReconTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     @Scheduled(cron = "${ledgerflow.reconciliation-cron:0 */5 * * * *}")
     public ReconciliationReportResponse runScheduledReconciliation() {
-        return runReconciliation();
+        return runReconciliationInternal(false);
     }
 
     /**
-     * Runs MySQL ledger reconciliation in a bounded DB transaction, releases the JDBC connection,
-     * and then runs paginated non-transactional CAS Redis hot-cache drift repair.
+     * Runs MySQL ledger reconciliation in a single REPEATABLE READ read-only snapshot,
+     * persists any discrepancies in a separate write transaction, releases the JDBC connection,
+     * and then runs paginated non-transactional CAS Redis hot-cache drift repair under a
+     * Redis distributed lock for multi-instance safety.
      */
     public ReconciliationReportResponse runReconciliation() {
-        String runId = LedgerCoreService.generateNo("RECON");
-        MysqlReconResult mysqlResult = txTemplate.execute(status -> reconcileMysqlLedger(runId));
-        if (mysqlResult == null) {
-            throw new IllegalStateException("MySQL reconciliation returned null");
+        return runReconciliationInternal(true);
+    }
+
+    private ReconciliationReportResponse runReconciliationInternal(boolean failOnBusyLock) {
+        String lockOwner = UUID.randomUUID().toString();
+        boolean acquired = redisCache.acquireLock(
+                RedisBalanceCacheService.RECON_LOCK_KEY, lockOwner, RECON_LOCK_TTL_MS);
+        if (!acquired) {
+            if (failOnBusyLock) {
+                throw new LedgerException(
+                        HttpStatus.CONFLICT,
+                        "RECONCILIATION_IN_PROGRESS",
+                        "Another reconciliation run is currently in progress");
+            }
+            log.info("Skipping scheduled reconciliation because another instance holds {}",
+                    RedisBalanceCacheService.RECON_LOCK_KEY);
+            return null;
         }
 
-        // Execute Redis drift scan & CAS self-healing OUTSIDE any MySQL transaction
-        int redisDriftsRepaired = reconcileRedisHotCacheDrift(runId);
+        try {
+            String runId = LedgerCoreService.generateNo("RECON");
+            MysqlReconResult mysqlResult = reconcileMysqlLedger(runId);
 
-        return new ReconciliationReportResponse(
-                runId,
-                mysqlResult.globalNetSum(),
-                mysqlResult.globalBalanced(),
-                mysqlResult.anomalies().size(),
-                redisDriftsRepaired,
-                mysqlResult.anomalies(),
-                Instant.now());
+            // Execute Redis drift scan & CAS self-healing OUTSIDE any MySQL transaction
+            int redisDriftsRepaired = reconcileRedisHotCacheDrift(runId);
+
+            return new ReconciliationReportResponse(
+                    runId,
+                    mysqlResult.globalNetSum(),
+                    mysqlResult.globalBalanced(),
+                    mysqlResult.anomalies().size(),
+                    redisDriftsRepaired,
+                    mysqlResult.anomalies(),
+                    Instant.now());
+        } finally {
+            try {
+                redisCache.releaseLock(RedisBalanceCacheService.RECON_LOCK_KEY, lockOwner);
+            } catch (Exception ex) {
+                log.warn("Failed to release reconciliation lock {}: {}",
+                        RedisBalanceCacheService.RECON_LOCK_KEY, ex.getMessage());
+            }
+        }
+    }
+
+    private record DiscrepantRow(
+            Long accountId,
+            long recordedAvail,
+            long computedAvail,
+            long recordedFrozen,
+            long computedFrozen) {
+    }
+
+    private record ReconReadSnapshot(long globalNetSum, boolean globalBalanced, List<DiscrepantRow> discrepantRows) {
     }
 
     private record MysqlReconResult(long globalNetSum, boolean globalBalanced, List<AnomalyItem> anomalies) {
     }
 
     private MysqlReconResult reconcileMysqlLedger(String runId) {
-        Long netSumObj = entryRepository.computeGlobalNetSum();
-        long globalNetSum = netSumObj != null ? netSumObj : 0L;
-        boolean globalBalanced = (globalNetSum == 0L);
+        // Execute both global zero-sum check and per-account bucket scan inside ONE single
+        // REPEATABLE READ read-only transaction so both queries observe the exact same MVCC snapshot
+        // even when MySQL's global isolation level is READ-COMMITTED!
+        ReconReadSnapshot snapshot = readOnlyReconTx.execute(status -> {
+            Long netSumObj = entryRepository.computeGlobalNetSum();
+            long globalNetSum = netSumObj != null ? netSumObj : 0L;
+            boolean globalBalanced = (globalNetSum == 0L);
 
-        List<AccountReconciliationProjection> discrepantRows = entryRepository.findDiscrepantAccounts();
+            List<AccountReconciliationProjection> projections = entryRepository.findDiscrepantAccounts();
+            List<DiscrepantRow> rows = new ArrayList<>(projections.size());
+            for (AccountReconciliationProjection p : projections) {
+                rows.add(new DiscrepantRow(
+                        p.getAccountId(),
+                        p.getRecordedAvail() != null ? p.getRecordedAvail() : 0L,
+                        p.getComputedAvail() != null ? p.getComputedAvail() : 0L,
+                        p.getRecordedFrozen() != null ? p.getRecordedFrozen() : 0L,
+                        p.getComputedFrozen() != null ? p.getComputedFrozen() : 0L));
+            }
+            return new ReconReadSnapshot(globalNetSum, globalBalanced, rows);
+        });
+        if (snapshot == null) {
+            throw new IllegalStateException("MySQL reconciliation snapshot returned null");
+        }
+
+        if (snapshot.discrepantRows().isEmpty()) {
+            return new MysqlReconResult(snapshot.globalNetSum(), snapshot.globalBalanced(), List.of());
+        }
+
+        // Persist detected anomalies in separate write transaction(s) only when discrepancies exist.
         List<ReconciliationAnomaly> activeAnomalies = new ArrayList<>();
         int newlyCreated = 0;
 
-        for (AccountReconciliationProjection row : discrepantRows) {
-            long recAvail = row.getRecordedAvail() != null ? row.getRecordedAvail() : 0L;
-            long compAvail = row.getComputedAvail() != null ? row.getComputedAvail() : 0L;
-            if (recAvail != compAvail) {
-                UpsertResult up = upsertOpenAnomaly(runId, row.getAccountId(), BucketType.AVAILABLE, recAvail, compAvail);
+        for (DiscrepantRow row : snapshot.discrepantRows()) {
+            if (row.recordedAvail() != row.computedAvail()) {
+                UpsertResult up = upsertOpenAnomaly(
+                        runId, row.accountId(), BucketType.AVAILABLE, row.recordedAvail(), row.computedAvail());
                 activeAnomalies.add(up.anomaly());
                 if (up.created()) {
                     newlyCreated++;
                 }
             }
-
-            long recFrozen = row.getRecordedFrozen() != null ? row.getRecordedFrozen() : 0L;
-            long compFrozen = row.getComputedFrozen() != null ? row.getComputedFrozen() : 0L;
-            if (recFrozen != compFrozen) {
-                UpsertResult up = upsertOpenAnomaly(runId, row.getAccountId(), BucketType.FROZEN, recFrozen, compFrozen);
+            if (row.recordedFrozen() != row.computedFrozen()) {
+                UpsertResult up = upsertOpenAnomaly(
+                        runId, row.accountId(), BucketType.FROZEN, row.recordedFrozen(), row.computedFrozen());
                 activeAnomalies.add(up.anomaly());
                 if (up.created()) {
                     newlyCreated++;
@@ -146,7 +208,7 @@ public class ReconciliationService {
         List<AnomalyItem> dtoItems = activeAnomalies.stream()
                 .map(ReconciliationService::toAnomalyItem)
                 .toList();
-        return new MysqlReconResult(globalNetSum, globalBalanced, dtoItems);
+        return new MysqlReconResult(snapshot.globalNetSum(), snapshot.globalBalanced(), dtoItems);
     }
 
     private record UpsertResult(ReconciliationAnomaly anomaly, boolean created) {
@@ -158,16 +220,29 @@ public class ReconciliationService {
             BucketType bucket,
             long recordedBalance,
             long computedBalance) {
-        Optional<ReconciliationAnomaly> existingOpen =
-                anomalyRepository.findFirstByAccountIdAndBucketAndStatus(accountId, bucket, AnomalyStatus.OPEN);
-        if (existingOpen.isPresent()) {
-            ReconciliationAnomaly existing = existingOpen.get();
-            existing.updateBalances(recordedBalance, computedBalance);
-            return new UpsertResult(anomalyRepository.save(existing), false);
+        try {
+            return writeReconTx.execute(status -> {
+                Optional<ReconciliationAnomaly> existingOpen =
+                        anomalyRepository.findFirstByAccountIdAndBucketAndStatus(accountId, bucket, AnomalyStatus.OPEN);
+                if (existingOpen.isPresent()) {
+                    ReconciliationAnomaly existing = existingOpen.get();
+                    existing.updateBalances(recordedBalance, computedBalance);
+                    return new UpsertResult(anomalyRepository.saveAndFlush(existing), false);
+                }
+                ReconciliationAnomaly created = anomalyRepository.saveAndFlush(new ReconciliationAnomaly(
+                        runId, accountId, bucket, recordedBalance, computedBalance));
+                return new UpsertResult(created, true);
+            });
+        } catch (DataIntegrityViolationException dupEx) {
+            // Concurrent writer won uk_recon_open_anomaly -> re-fetch winning OPEN row in a fresh tx
+            return writeReconTx.execute(status -> {
+                ReconciliationAnomaly winner = anomalyRepository
+                        .findFirstByAccountIdAndBucketAndStatus(accountId, bucket, AnomalyStatus.OPEN)
+                        .orElseThrow(() -> dupEx);
+                winner.updateBalances(recordedBalance, computedBalance);
+                return new UpsertResult(anomalyRepository.saveAndFlush(winner), false);
+            });
         }
-        ReconciliationAnomaly created = anomalyRepository.save(new ReconciliationAnomaly(
-                runId, accountId, bucket, recordedBalance, computedBalance));
-        return new UpsertResult(created, true);
     }
 
     private int reconcileRedisHotCacheDrift(String runId) {
@@ -181,7 +256,7 @@ public class ReconciliationService {
                 Long accountId = wallet.getId();
                 Optional<Long> cachedOpt = redisCache.getCachedBalance(accountId);
                 if (cachedOpt.isEmpty()) {
-                    suspectedRedisDrift.remove(accountId);
+                    redisCache.clearSuspectedRedisDrift(accountId);
                     continue;
                 }
 
@@ -190,24 +265,24 @@ public class ReconciliationService {
                 long drift = cachedBal - dbBal;
 
                 if (drift == 0L) {
-                    suspectedRedisDrift.remove(accountId);
+                    redisCache.clearSuspectedRedisDrift(accountId);
                     continue;
                 }
 
-                Long prevDrift = suspectedRedisDrift.get(accountId);
-                if (prevDrift != null && prevDrift.longValue() == drift) {
+                Optional<Long> prevDriftOpt = redisCache.getSuspectedRedisDrift(accountId);
+                if (prevDriftOpt.isPresent() && prevDriftOpt.get().longValue() == drift) {
                     // Re-read fresh DB balance right before CAS repair to avoid syncing a stale page snapshot
                     long freshDbBal = accountRepository.findById(accountId)
                             .map(Account::getAvailableBalance)
                             .orElse(dbBal);
                     if (cachedBal - freshDbBal != drift) {
-                        suspectedRedisDrift.put(accountId, cachedBal - freshDbBal);
+                        redisCache.putSuspectedRedisDrift(accountId, cachedBal - freshDbBal);
                         continue;
                     }
                     // Atomic CAS Lua script: only overwrites Redis if current value STILL equals cachedBal,
                     // ensuring concurrent live billing traffic is never clobbered!
                     boolean swapped = redisCache.casSyncBalance(accountId, cachedBal, freshDbBal);
-                    suspectedRedisDrift.remove(accountId);
+                    redisCache.clearSuspectedRedisDrift(accountId);
                     if (swapped) {
                         repairedCount++;
                         log.warn(
@@ -220,7 +295,7 @@ public class ReconciliationService {
                     }
                 } else {
                     // First observation or actively changing drift (likely in-flight Kafka batch lag): record & wait
-                    suspectedRedisDrift.put(accountId, drift);
+                    redisCache.putSuspectedRedisDrift(accountId, drift);
                     log.debug(
                             "Reconciliation run {} observed transient Redis diff for account {}: redis={}, mysql={}, diff={}",
                             runId, accountId, cachedBal, dbBal, drift);
@@ -241,7 +316,9 @@ public class ReconciliationService {
     /**
      * Compensate an OPEN balance anomaly under a pessimistic row lock with strict Idempotency-Key support.
      * Recomputes live SUM(CREDIT - DEBIT) inside the row lock so legitimate deposits/charges posted
-     * between anomaly detection and compensation are NEVER overwritten by a stale anomaly snapshot!
+     * between anomaly detection and compensation are NEVER overwritten by a stale anomaly snapshot.
+     * If the live discrepancy has already self-resolved (liveDiff == 0), marks the anomaly RESOLVED
+     * without generating a fake ADJUSTMENT transaction.
      */
     @Transactional
     public AnomalyItem compensateAnomaly(Long anomalyId, String idempotencyKey) {
@@ -283,8 +360,18 @@ public class ReconciliationService {
                 ? target.getAvailableBalance()
                 : target.getFrozenBalance();
         long liveDiff = currentRecorded - authoritativeBalance;
-        long absDiff = Math.abs(liveDiff);
 
+        // If the discrepancy has already cleared (e.g. out-of-band fix or transient mismatch),
+        // mark RESOLVED with no fake ADJUSTMENT transaction, no account mutation, and no Redis sync.
+        if (liveDiff == 0L) {
+            anomaly.updateBalances(currentRecorded, authoritativeBalance);
+            anomaly.setStatus(AnomalyStatus.RESOLVED);
+            anomaly.setCompensationTx(null);
+            anomalyRepository.saveAndFlush(anomaly);
+            return toAnomalyItem(anomaly);
+        }
+
+        long absDiff = Math.abs(liveDiff);
         if (anomaly.getBucket() == BucketType.AVAILABLE) {
             target.setAvailableBalance(authoritativeBalance);
         } else {
@@ -298,7 +385,7 @@ public class ReconciliationService {
                 target.getId(),
                 idem,
                 TxType.ADJUSTMENT,
-                absDiff > 0 ? absDiff : 1L,
+                absDiff,
                 "ANOMALY_" + anomaly.getId());
         adjTx.setRequestHash(requestHash);
         txRepository.saveAndFlush(adjTx);
@@ -309,7 +396,7 @@ public class ReconciliationService {
         anomalyRepository.saveAndFlush(anomaly);
 
         long targetId = target.getId();
-        boolean syncRedis = (anomaly.getBucket() == BucketType.AVAILABLE && liveDiff != 0);
+        boolean syncRedis = (anomaly.getBucket() == BucketType.AVAILABLE);
         registerAfterCommit(() -> {
             if (syncRedis) {
                 try {

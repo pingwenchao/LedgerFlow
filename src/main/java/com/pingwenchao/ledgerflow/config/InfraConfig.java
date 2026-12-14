@@ -1,6 +1,7 @@
 package com.pingwenchao.ledgerflow.config;
 
 import com.pingwenchao.ledgerflow.dto.MicroChargeEvent;
+import com.pingwenchao.ledgerflow.exception.NonRetryablePoisonRecordException;
 import java.util.List;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.common.TopicPartition;
@@ -67,6 +68,14 @@ public class InfraConfig {
     }
 
     @Bean
+    public DefaultRedisScript<Long> releaseLockRedisScript() {
+        DefaultRedisScript<Long> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/release_lock.lua"));
+        script.setResultType(Long.class);
+        return script;
+    }
+
+    @Bean
     public NewTopic microChargeTopic(LedgerProperties props) {
         return TopicBuilder.name(props.getKafka().getMicroChargeTopic())
                 .partitions(4)
@@ -91,8 +100,11 @@ public class InfraConfig {
                 (record, ex) -> new TopicPartition(
                         props.getKafka().getMicroChargeDlqTopic(),
                         Math.floorMod(record.partition(), DLQ_PARTITIONS)));
-        // Retry 3 times (interval 100ms) before routing poison records to DLQ
-        return new DefaultErrorHandler(recoverer, new FixedBackOff(100L, 3L));
+        // Retry transient failures 3 times (100ms interval) before DLQ; route deterministic
+        // structural poison records straight to DLQ without wasting retries blocking the partition.
+        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, new FixedBackOff(100L, 3L));
+        errorHandler.addNotRetryableExceptions(NonRetryablePoisonRecordException.class);
+        return errorHandler;
     }
 
     @Bean

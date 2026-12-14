@@ -14,6 +14,7 @@ import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.MicroChargeResponse;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.ReconciliationReportResponse;
 import com.pingwenchao.ledgerflow.dto.MicroChargeEvent;
+import com.pingwenchao.ledgerflow.exception.IdempotencyConflictException;
 import com.pingwenchao.ledgerflow.exception.InsufficientFundsException;
 import com.pingwenchao.ledgerflow.exception.UpstreamBrokerException;
 import com.pingwenchao.ledgerflow.repository.AccountRepository;
@@ -53,7 +54,7 @@ import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.support.SendResult;
 
 /**
- * 16 Redis Lua Atomic Pre-Deduction + Cross-Path Isolation + Sync Kafka Ack + Poison/Underflow DLQ Tests.
+ * 18 Redis Lua Atomic Pre-Deduction + Cross-Path Isolation + Sync Kafka Ack + Timeout Uncertainty + Poison/Underflow DLQ Tests.
  */
 class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
 
@@ -387,15 +388,15 @@ class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void test12_asyncKafkaBrokerFailureSynchronouslyRollsBackRedisAndThrows503() {
+    void test12_definiteAsyncKafkaBrokerFailureSynchronouslyRollsBackRedisAndThrows503() {
         AccountResponse acc = fundedHotWallet(4_000L);
         String idem = "mch-async-fail-" + UUID.randomUUID();
 
-        // Exercise the REAL publishToKafka(.get(timeout)) path with an asynchronously failed CompletableFuture
+        // Exercise the REAL publishToKafka(.get(timeout)) path with a definite non-timeout broker failure
         KafkaTemplate<String, Object> failingTemplate = new KafkaTemplate<>(kafkaTemplate.getProducerFactory()) {
             @Override
             public CompletableFuture<SendResult<String, Object>> send(String topic, String key, Object data) {
-                return CompletableFuture.failedFuture(new TimeoutException("Simulated async broker failure"));
+                return CompletableFuture.failedFuture(new IllegalStateException("Simulated definite broker rejection"));
             }
         };
         MicroBillingService serviceWithFailingBroker = new MicroBillingService(
@@ -623,5 +624,92 @@ class HotAccountKafkaFlowTest extends AbstractIntegrationTest {
             });
             assertThat(payloads).noneMatch(v -> v != null && (v.contains(txA) || v.contains(txC)));
         }
+    }
+
+    @Test
+    void test17_ambiguousKafkaTimeoutMarksUncertainPreservesRedisAndRecoversSafelyOnRetry() {
+        AccountResponse acc = fundedHotWallet(4_000L);
+        String idem = "mch-timeout-uncertain-" + UUID.randomUUID();
+
+        // Attempt 1: Kafka send times out (ambiguous outcome — event may or may not have landed on broker)
+        KafkaTemplate<String, Object> timingOutTemplate = new KafkaTemplate<>(kafkaTemplate.getProducerFactory()) {
+            @Override
+            public CompletableFuture<SendResult<String, Object>> send(String topic, String key, Object data) {
+                return CompletableFuture.failedFuture(new TimeoutException("Simulated broker ack timeout"));
+            }
+        };
+        MicroBillingService timeoutService = new MicroBillingService(
+                redisCache, accountRepository, txRepository, timingOutTemplate, props, metrics);
+
+        assertThatThrownBy(() -> timeoutService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 1_500L, "TIMEOUT_REF")))
+                .isInstanceOf(UpstreamBrokerException.class);
+
+        // Redis MUST NOT roll back immediately; deduction is held at 2,500 and idemKey tagged UNCERTAIN|...
+        assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id())))
+                .isEqualTo("2500");
+        String storedIdem = redisTemplate.opsForValue().get(RedisBalanceCacheService.idempotencyKey(acc.id(), idem));
+        assertThat(storedIdem).isNotNull().startsWith(RedisBalanceCacheService.UNCERTAIN_PREFIX);
+
+        // Tampered amount on same key while UNCERTAIN must still return 409 IDEMPOTENCY_KEY_CONFLICT
+        assertThatThrownBy(() -> microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 900L, "TIMEOUT_REF")))
+                .isInstanceOf(IdempotencyConflictException.class);
+
+        // Attempt 2: Client retries with identical Idempotency-Key & payload on healthy service ->
+        // re-publishes same txNo to Kafka, promotes UNCERTAIN key, and does NOT double-deduct Redis!
+        MicroChargeResponse recovered = microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 1_500L, "TIMEOUT_REF"));
+        assertThat(recovered.amount()).isEqualTo(1_500L);
+        assertThat(recovered.remainingCachedBalance()).isEqualTo(2_500L);
+        assertThat(redisTemplate.opsForValue().get(RedisBalanceCacheService.balanceKey(acc.id())))
+                .isEqualTo("2500");
+        String promotedIdem = redisTemplate.opsForValue().get(RedisBalanceCacheService.idempotencyKey(acc.id(), idem));
+        assertThat(promotedIdem).isNotNull().doesNotStartWith(RedisBalanceCacheService.UNCERTAIN_PREFIX);
+
+        // Attempt 3: Subsequent retry hits clean Redis idempotent replay with identical txNo
+        MicroChargeResponse replay = microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 1_500L, "TIMEOUT_REF"));
+        assertThat(replay.idempotentReplay()).isTrue();
+        assertThat(replay.txNo()).isEqualTo(recovered.txNo());
+
+        // MySQL settles to exact single deduction (2,500)
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(2_500L);
+            assertThat(txRepository.findByTxNo(recovered.txNo())).isPresent();
+        });
+    }
+
+    @Test
+    void test18_postTtlExpiredIdemReDeductionIsCompensatedInRedisAndKeysUseClusterHashTags() {
+        AccountResponse acc = fundedHotWallet(5_000L);
+        String idem = "mch-post-ttl-" + UUID.randomUUID();
+
+        // Verify Redis Cluster {accountId} hash tags
+        String balKey = RedisBalanceCacheService.balanceKey(acc.id());
+        String idemKey = RedisBalanceCacheService.idempotencyKey(acc.id(), idem);
+        assertThat(balKey).isEqualTo("ledger:bal:{" + acc.id() + "}");
+        assertThat(idemKey).isEqualTo("ledger:idem:{" + acc.id() + "}:" + idem);
+
+        // Charge 500 and wait for MySQL persistence
+        MicroChargeResponse first = microBillingService.chargeMicro(
+                idem, new MicroChargeRequest(acc.id(), 500L, "TTL_REF"));
+        assertThat(first.remainingCachedBalance()).isEqualTo(4_500L);
+        assertThat(redisTemplate.getExpire(balKey)).isPositive();
+
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(4_500L));
+
+        // Simulate Redis idempotency key expiry while balance key stayed warm (e.g. >24h retry)
+        redisTemplate.delete(idemKey);
+
+        // Retry triggers a new Redis pre-deduction (4,500 -> 4,000) with a distinct txNo,
+        // which BatchLedgerConsumer catches via DB unique key and compensates in Redis!
+        microBillingService.chargeMicro(idem, new MicroChargeRequest(acc.id(), 500L, "TTL_REF"));
+
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(4_500L);
+            assertThat(redisTemplate.opsForValue().get(balKey)).isEqualTo("4500");
+        });
     }
 }

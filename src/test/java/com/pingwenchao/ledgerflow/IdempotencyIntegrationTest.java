@@ -42,7 +42,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
 /**
- * 13 Global Idempotency, Conflict Fingerprinting & 50-Thread Same-Key Race Integration Tests.
+ * 14 Global Idempotency, Conflict Fingerprinting & 50-Thread Same-Key Race Integration Tests.
  */
 class IdempotencyIntegrationTest extends AbstractIntegrationTest {
 
@@ -329,5 +329,29 @@ class IdempotencyIntegrationTest extends AbstractIntegrationTest {
                 key, new MicroChargeRequest(acc.id(), 450L, "CALL_1"));
         assertThat(dbReplay.idempotentReplay()).isTrue();
         assertThat(dbReplay.amount()).isEqualTo(450L);
+    }
+
+    @Test
+    void test14_createHoldWithSameIdempotencyKeyAndDifferentTtlThrows409Conflict() {
+        AccountResponse acc = newWallet();
+        ledgerService.deposit(UUID.randomUUID().toString(), new DepositRequest(acc.id(), 10_000L, null));
+        String key = "idem-hold-ttl-" + UUID.randomUUID();
+
+        HoldResponse first = ledgerService.createHold(
+                key, new CreateHoldRequest(acc.id(), 3_000L, 600L, "TTL_CHK"));
+        assertThat(first.idempotentReplay()).isFalse();
+
+        // Identical TTL replays cleanly
+        HoldResponse replay = ledgerService.createHold(
+                key, new CreateHoldRequest(acc.id(), 3_000L, 600L, "TTL_CHK"));
+        assertThat(replay.idempotentReplay()).isTrue();
+        assertThat(replay.holdNo()).isEqualTo(first.holdNo());
+
+        // Different TTL with identical key, amount & referenceId MUST return 409 Conflict
+        assertThatThrownBy(() -> ledgerService.createHold(
+                key, new CreateHoldRequest(acc.id(), 3_000L, 1200L, "TTL_CHK")))
+                .isInstanceOf(IdempotencyConflictException.class)
+                .satisfies(ex -> assertThat(((IdempotencyConflictException) ex).getStatus())
+                        .isEqualTo(HttpStatus.CONFLICT));
     }
 }

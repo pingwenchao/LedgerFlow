@@ -20,6 +20,7 @@ import com.pingwenchao.ledgerflow.service.RedisBalanceCacheService.PreDeductResu
 import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -112,6 +113,49 @@ public class MicroBillingService {
                     throw new IdempotencyConflictException(
                             "Idempotency-Key '" + idem + "' was already used with a different request payload");
                 }
+                // Ambiguous timeout recovery path: the initial Kafka send timed out so Redis kept the
+                // deduction and tagged idemKey as UNCERTAIN. Safely re-publish the exact same txNo to
+                // Kafka (BatchLedgerConsumer deduplicates by (account_id, idempotency_key) if attempt 1
+                // actually landed on broker) and promote idemKey upon ack without double-deducting Redis!
+                if (result.uncertain()) {
+                    MicroChargeEvent retryEvent = new MicroChargeEvent(
+                            result.txNo(),
+                            req.accountId(),
+                            idem,
+                            result.storedAmount(),
+                            req.referenceId(),
+                            Instant.now());
+                    try {
+                        publishToKafka(retryEvent);
+                        try {
+                            redisCache.promoteUncertainIdem(
+                                    req.accountId(), idem, result.txNo(), result.storedAmount(), requestHash);
+                        } catch (Exception redisEx) {
+                            log.warn("Failed to promote UNCERTAIN idemKey for tx {} after Kafka ack: {}",
+                                    result.txNo(), redisEx.getMessage());
+                            metrics.recordRedisSyncError();
+                        }
+                        metrics.recordMicroChargeSuccess();
+                        return new MicroChargeResponse(
+                                result.txNo(),
+                                req.accountId(),
+                                idem,
+                                result.storedAmount(),
+                                result.remainingBalance(),
+                                "ACCEPTED",
+                                false);
+                    } catch (Exception ex) {
+                        if (ex instanceof InterruptedException) {
+                            Thread.currentThread().interrupt();
+                        }
+                        // Never blindly roll back Redis once in UNCERTAIN state (attempt 1 may have reached Kafka);
+                        // keep UNCERTAIN so a subsequent retry recovers or 2-pass CAS recon heals Redis.
+                        log.warn("Kafka retry publish failed for UNCERTAIN tx {}; keeping UNCERTAIN state: {}",
+                                result.txNo(), ex.getMessage());
+                        throw new UpstreamBrokerException(
+                                "Billing event broker unavailable; previous attempt status uncertain, safe to retry with same Idempotency-Key");
+                    }
+                }
                 metrics.recordIdempotentHit();
                 return new MicroChargeResponse(
                         result.txNo(),
@@ -135,8 +179,9 @@ public class MicroBillingService {
                                 + "); safe to retry with same Idempotency-Key");
             }
 
-            // Publish asynchronously-batched persistence event to Kafka with bounded broker ack guarantee;
-            // on failure, immediately execute compensating Lua rollback so 0 funds are lost!
+            // Publish asynchronously-batched persistence event to Kafka with bounded broker ack guarantee:
+            // - Definite failure (non-timeout) -> immediate atomic Lua rollback + 503.
+            // - Ambiguous timeout -> preserve Redis deduction, mark idemKey UNCERTAIN + 503 for safe retry!
             MicroChargeEvent event = new MicroChargeEvent(
                     result.txNo(),
                     req.accountId(),
@@ -160,6 +205,19 @@ public class MicroBillingService {
                 if (ex instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
+                if (isAmbiguousTimeout(ex)) {
+                    log.warn("Kafka publish timed out (ambiguous ack) for tx {}; marking UNCERTAIN without rolling back Redis: {}",
+                            result.txNo(), ex.getMessage());
+                    try {
+                        redisCache.markIdemUncertain(req.accountId(), idem, result.txNo(), req.amount(), requestHash);
+                    } catch (Exception redisEx) {
+                        log.error("Failed to mark UNCERTAIN state in Redis for tx {}: {}",
+                                result.txNo(), redisEx.getMessage());
+                        metrics.recordRedisSyncError();
+                    }
+                    throw new UpstreamBrokerException(
+                            "Billing event broker ack timed out; transaction status uncertain, safe to retry with same Idempotency-Key");
+                }
                 log.error("Kafka publish failed for tx {}; rolling back Redis pre-deduction: {}",
                         result.txNo(), ex.getMessage());
                 redisCache.rollbackPreDeduct(req.accountId(), idem, req.amount(), result.txNo(), requestHash);
@@ -170,6 +228,18 @@ public class MicroBillingService {
         } finally {
             metrics.recordMicroChargeLatency(System.nanoTime() - startNanos);
         }
+    }
+
+    private static boolean isAmbiguousTimeout(Throwable ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof TimeoutException
+                    || cur instanceof org.apache.kafka.common.errors.TimeoutException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     protected void publishToKafka(MicroChargeEvent event) throws Exception {

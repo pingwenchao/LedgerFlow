@@ -3,6 +3,7 @@
 -- ARGV[1]: charge amount (integer > 0)
 -- ARGV[2]: idempotency TTL in seconds (e.g. 86400)
 -- ARGV[3]: encoded idempotency payload "txNo|amount|requestHash"
+-- ARGV[4]: sliding balance TTL in seconds (aligned <= idempotency TTL, e.g. 86400)
 -- Return: {code, remaining_balance, existing_or_new_payload}
 --   1  = SUCCESS (deducted)
 --   0  = DUPLICATE (already processed, idempotent hit)
@@ -26,5 +27,7 @@ if current < amount then
 end
 
 local remaining = redis.call('DECRBY', KEYS[1], amount)
+local balTtl = tonumber(ARGV[4] or ARGV[2])
+redis.call('EXPIRE', KEYS[1], balTtl)
 redis.call('SET', KEYS[2], ARGV[3], 'EX', tonumber(ARGV[2]))
 return {1, remaining, ARGV[3]}

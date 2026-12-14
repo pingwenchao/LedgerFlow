@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.pingwenchao.ledgerflow.domain.AnomalyStatus;
+import com.pingwenchao.ledgerflow.domain.BucketType;
 import com.pingwenchao.ledgerflow.domain.HoldRecord;
 import com.pingwenchao.ledgerflow.domain.HoldStatus;
 import com.pingwenchao.ledgerflow.domain.ReconciliationAnomaly;
@@ -16,7 +17,9 @@ import com.pingwenchao.ledgerflow.dto.ApiDtos.DepositRequest;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.HoldResponse;
 import com.pingwenchao.ledgerflow.dto.ApiDtos.ReconciliationReportResponse;
 import com.pingwenchao.ledgerflow.exception.InvalidStateTransitionException;
+import com.pingwenchao.ledgerflow.exception.LedgerException;
 import com.pingwenchao.ledgerflow.repository.HoldRecordRepository;
+import com.pingwenchao.ledgerflow.repository.LedgerTransactionRepository;
 import com.pingwenchao.ledgerflow.repository.ReconciliationAnomalyRepository;
 import com.pingwenchao.ledgerflow.service.LedgerCoreService;
 import com.pingwenchao.ledgerflow.service.ReconciliationService;
@@ -26,13 +29,14 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
- * 14 T+0 Automated Reconciliation, Live Recompute Compensation, Open Anomaly Dedup,
+ * 16 T+0 Automated Reconciliation, Live Recompute Compensation, Distributed Lock, Open Anomaly Dedup,
  * CAS Redis Drift Self-Healing, Hold Expiry & Prometheus Tests.
  */
 class ReconciliationEngineTest extends AbstractIntegrationTest {
@@ -48,6 +52,9 @@ class ReconciliationEngineTest extends AbstractIntegrationTest {
 
     @Autowired
     private ReconciliationAnomalyRepository anomalyRepository;
+
+    @Autowired
+    private LedgerTransactionRepository txRepository;
 
     @Autowired
     private RedisBalanceCacheService redisCache;
@@ -375,5 +382,73 @@ class ReconciliationEngineTest extends AbstractIntegrationTest {
         boolean swappedExact = redisCache.casSyncBalance(acc.id(), 9_100L, 10_000L);
         assertThat(swappedExact).isTrue();
         assertThat(redisTemplate.opsForValue().get(key)).isEqualTo("10000");
+    }
+
+    @Test
+    void test15_compensateAnomalyWhenLiveDiffIsZeroMarksResolvedWithoutFakeAdjustmentTx() {
+        AccountResponse acc = newFundedWallet(10_000L);
+        try {
+            // T0: Introduce out-of-band drift and detect OPEN anomaly
+            jdbcTemplate.update("UPDATE accounts SET available_balance = 10500 WHERE id = ?", acc.id());
+            AnomalyItem detected = reconciliationService.runReconciliation().anomalies().stream()
+                    .filter(a -> a.accountId().equals(acc.id()) && "AVAILABLE".equals(a.bucket()))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(detected.status()).isEqualTo("OPEN");
+
+            // T1: Balance is repaired out-of-band before operator runs compensateAnomaly -> liveDiff == 0
+            jdbcTemplate.update("UPDATE accounts SET available_balance = 10000 WHERE id = ?", acc.id());
+
+            String idem = "resolve-zero-" + UUID.randomUUID();
+            AnomalyItem resolved = reconciliationService.compensateAnomaly(detected.id(), idem);
+            assertThat(resolved.status()).isEqualTo("RESOLVED");
+            assertThat(resolved.diffAmount()).isZero();
+            assertThat(resolved.compensationTx()).isNull();
+
+            // Must NOT create any fake 1-cent ADJUSTMENT transaction!
+            assertThat(txRepository.findByAccountIdAndIdempotencyKey(acc.id(), idem)).isEmpty();
+            assertThat(ledgerService.getAccount(acc.id()).availableBalance()).isEqualTo(10_000L);
+            assertThat(reconciliationService.runReconciliation().anomalyCount()).isZero();
+        } finally {
+            cleanupTamperedAccount(acc.id(), 10_000L, 0L);
+        }
+    }
+
+    @Test
+    void test16_distributedLockGuardsConcurrentReconciliationAndUniqueConstraintGuardsOpenAnomaly() {
+        String foreignOwner = "other-node-" + UUID.randomUUID();
+        boolean acquired = redisCache.acquireLock(RedisBalanceCacheService.RECON_LOCK_KEY, foreignOwner, 30_000L);
+        assertThat(acquired).isTrue();
+        try {
+            // Scheduled run skips silently without error when lock is held by another instance
+            assertThat(reconciliationService.runScheduledReconciliation()).isNull();
+
+            // Manual run returns 409 RECONCILIATION_IN_PROGRESS
+            assertThatThrownBy(() -> reconciliationService.runReconciliation())
+                    .isInstanceOf(LedgerException.class)
+                    .satisfies(ex -> {
+                        LedgerException le = (LedgerException) ex;
+                        assertThat(le.getStatus()).isEqualTo(HttpStatus.CONFLICT);
+                        assertThat(le.getErrorCode()).isEqualTo("RECONCILIATION_IN_PROGRESS");
+                    });
+        } finally {
+            assertThat(redisCache.releaseLock(RedisBalanceCacheService.RECON_LOCK_KEY, foreignOwner)).isTrue();
+        }
+
+        // Once lock is released, reconciliation succeeds cleanly
+        assertThat(reconciliationService.runReconciliation().globalBalanced()).isTrue();
+
+        // Verify DB-level uk_recon_open_anomaly prevents duplicate OPEN rows for same (account_id, bucket)
+        AccountResponse acc = newFundedWallet(5_000L);
+        ReconciliationAnomaly first = anomalyRepository.saveAndFlush(
+                new ReconciliationAnomaly("RECON_LOCK_1", acc.id(), BucketType.AVAILABLE, 5_100L, 5_000L));
+        try {
+            assertThatThrownBy(() -> anomalyRepository.saveAndFlush(
+                    new ReconciliationAnomaly("RECON_LOCK_2", acc.id(), BucketType.AVAILABLE, 5_200L, 5_000L)))
+                    .isInstanceOf(DataIntegrityViolationException.class);
+        } finally {
+            first.setStatus(AnomalyStatus.RESOLVED);
+            anomalyRepository.saveAndFlush(first);
+        }
     }
 }
