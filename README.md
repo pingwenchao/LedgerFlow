@@ -19,17 +19,17 @@
 flowchart TB
     Client["Business Services / k6 Load Generator\nMandatory Header: Idempotency-Key"] --> API["Spring Boot 3 Billing Gateway\nValidation · SHA-256 Request Fingerprint · Swagger UI · Micrometer"]
 
-    API -->|"Path A: Strong-Consistency Core Ops\nDeposit · Direct Charge · Pre-Auth Hold · Capture · Release · Refund"| CoreSvc["LedgerCoreService\n@Version CAS + Strict id ASC Lock Order + reserve_if_cached.lua"]
+    API -->|"Path A: Strong-Consistency Core Ops\nDeposit · Direct Charge · Pre-Auth Hold · Capture · Release · Refund"| CoreSvc["LedgerCoreService\nSystem-Shard PESSIMISTIC_WRITE + User @Version CAS\nDynamic id ASC Flush + reserve_if_cached.lua"]
     CoreSvc -->|"Atomic Account Update + Append-Only Balanced Entries"| MySQL["MySQL 8.0\nImmutable Double-Entry Ledger (BIGINT Minor Units)"]
 
     API -->|"Path B: High-Frequency Micro-Billing\ne.g. Per-Request / Per-Token API Metering"| HotSvc["MicroBillingService"]
-    HotSvc -->|"EVALSHA pre_deduct.lua\nAtomic Idempotency (txNo|amount|hash) + Overdraft Check"| Redis["Redis 7\nHot Account Balance Cache + Idempotency Window"]
-    HotSvc -->|"Bounded Sync Broker Ack (Rollback Lua on Failure)"| Kafka["Apache Kafka (KRaft)\ntopic: ledger.micro.charges"]
+    HotSvc -->|"EVALSHA pre_deduct.lua ({accountId} Hash Tags)\nAtomic Idempotency (txNo|amount|hash) + Overdraft Check"| Redis["Redis 7\nCluster-Safe Balance Cache + Idempotency Window"]
+    HotSvc -->|"Bounded Sync Ack\nRollback on Failure / UNCERTAIN on Timeout"| Kafka["Apache Kafka (KRaft)\ntopic: ledger.micro.charges"]
     Kafka -->|"Batch Listener (up to 100 events)\nOrdered Lock: account_id ASC"| BatchConsumer["BatchLedgerConsumer\nBatched Double-Entry Persistence + Dedup + Per-Record Isolation"]
     BatchConsumer --> MySQL
-    BatchConsumer -->|"BatchListenerFailedException\n3 Retries -> Partitioned DLQ"| DLQ["Kafka DLQ\nledger.micro.charges.dlq"]
+    BatchConsumer -->|"BatchListenerFailedException\n0-Retry Poison / 3-Retry Transient -> Partitioned DLQ"| DLQ["Kafka DLQ\nledger.micro.charges.dlq"]
 
-    Recon["ReconciliationService\nScheduled T+0 MySQL & Non-TX CAS Redis Drift Engine"] -->|"Live Recompute Compensation\n& 2-Pass CAS Redis Drift Self-Healing"| MySQL
+    Recon["ReconciliationService\nDistributed Lock + REPEATABLE READ Snapshot + CAS Redis Drift Engine"] -->|"Live Recompute Compensation\n& 2-Pass CAS Redis Drift Self-Healing"| MySQL
     Recon -->|"Anomaly Alerting + Audited ADJUSTMENT"| Alert["Prometheus / Grafana\nTPS · Histogram P99 · Zero-Loss Reconciliation"]
 ```
 
@@ -40,16 +40,17 @@ flowchart TB
 1. **Zero Floating-Point Drift & Overflow Safety (`BIGINT` Minor Currency Units)**: Every column, DTO, Redis counter, and Kafka payload operates strictly in integer minor units (e.g., `1 CNY = 100 cents`, bounded to `MAX_SAFE_AMOUNT = 2^53 - 1`) with `Math.addExact`/`Math.subtractExact` balance arithmetic and strict `CNY` currency validation.
 2. **Immutable Append-Only Double-Entry Accounting**: `ledger_entries` rows are strictly write-once (`INSERT`-only); every `ledger_transactions` record produces balanced `DEBIT` and `CREDIT` lines satisfying `SUM(CREDIT) == SUM(DEBIT)` globally at all times. Public billing APIs strictly isolate `USER_WALLET` accounts and reject direct access to `SYSTEM_CLEARING` / `PLATFORM_REVENUE` accounts.
 3. **Pre-Authorization State Machine (`HOLD -> CAPTURED / RELEASED / EXPIRED`)**: Supports bounded TTL (`1s..30d`), full capture, **partial capture with automatic surplus refund (`original - captured`) back to available balance in a 3-line balanced entry**, expiry enforcement on capture, manual release, and cursor-paginated auto-expiration of overdue holds.
-4. **Strict Idempotency with SHA-256 Request Fingerprinting (`409 Conflict`)**: Enforced via `(account_id, idempotency_key)` unique index + `request_hash` + persisted `response_snapshot` JSON (Path A) and atomic Lua `txNo|amount|requestHash` keys + DB fallback (Path B). Reusing an `Idempotency-Key` with a different amount, payload, or endpoint immediately returns `409 IDEMPOTENCY_KEY_CONFLICT`; valid replays return the original amount and snapshot safely under 50-thread contention.
+4. **Strict Idempotency (`SHA-256` Fingerprinting) & Unified HTTP Error Contract**: Enforced across account opening (`POST /api/v1/accounts` with persisted `Idempotency-Key` + `request_hash`: `201` created, `200` replay, `409` mismatch), Path A transactions (`(account_id, idempotency_key)` unique index + `request_hash` including normalized `ttlSeconds` on holds + `response_snapshot`), and Path B atomic Lua `txNo|amount|requestHash` keys + DB fallback. Reusing an `Idempotency-Key` with a different amount, payload, TTL, or endpoint returns `409 IDEMPOTENCY_KEY_CONFLICT`; valid replays return the original response safely under 50-thread contention, backed by unified `GlobalExceptionHandler` error envelopes (`400`/`404`/`405`/`409`/`415`/`503`/`500`).
 5. **Cross-Path Double-Spend Prevention & Hot-Account Contention Offloading**:
    - `reserve_if_cached.lua` atomically verifies and reserves cached balance right before Path A `directCharge`/`createHold` commits, mathematically preventing Path A from spending funds already deducted by in-flight Path B Kafka events (and restoring Redis on rollback).
-   - `pre_deduct.lua` executes balance check, deduction, and idempotency registration atomically in sub-millisecond Redis memory; `apply_delta_if_cached.lua` applies post-commit deltas without creating phantom 0-based keys after TTL eviction.
-   - `MicroBillingService` synchronously awaits Kafka broker acknowledgement (`acks=all`, `request.timeout.ms=1000`, `delivery.timeout.ms=1800 < sendTimeoutMs=2000`); on broker failure or timeout, `rollback_deduct.lua` atomically restores Redis and returns `503 Service Unavailable`.
-   - `BatchLedgerConsumer` wraps deserialization in `ErrorHandlingDeserializer`, locks affected accounts in **strict `account_id ASC` order** (matching Path A's `system shard -> user wallet` flush order to eliminate AB-BA deadlocks), deduplicates redeliveries, and isolates malformed/underflow records per-record via prefix commit + `BatchListenerFailedException` to partitioned `ledger.micro.charges.dlq`.
-   - **16-Way System Sub-Account Sharding (`SYS_REVENUE_CNY_00..15` / `SYS_CLEARING_CNY_00..15`)**: Deterministically shards platform counterparty accounts by `accountId % 16`, eliminating single-row hot-account contention across concurrent captures, refunds, and Kafka batch flushes.
-6. **T+0 Automated Reconciliation, Live-Recompute Compensation & CAS Redis Drift Self-Healing**:
-   - Verifies every account's `AVAILABLE` and `FROZEN` buckets against `ledger_entries` sums plus global zero-sum balance, deduplicating `OPEN` anomalies per `(accountId, bucket)`.
-   - `POST /api/v1/reconciliation/{id}/compensate` recomputes **live `SUM(CREDIT - DEBIT)` inside the pessimistic row lock**, guaranteeing legitimate deposits/charges posted after anomaly detection are never overwritten by a stale snapshot.
+   - **Redis Cluster Hash-Tag Co-Location & TTL Alignment**: Balance and idempotency keys share `{accountId}` hash tags (`ledger:bal:{accountId}`, `ledger:idem:{accountId}:{idemKey}`) so atomic Lua scripts execute within one cluster slot. Balance cache TTL stays `<= idempotencyTtlSeconds` (sliding refresh inside `pre_deduct.lua`), and `BatchLedgerConsumer` automatically compensates Redis via `applyDeltaIfCached` if a post-TTL replay hits an already persisted `(account_id, idempotency_key)` row; on catastrophic cold-start cache loss, Kafka consumer lag should be drained to zero before reopening Path B writes.
+   - `MicroBillingService` enables Kafka `enable.idempotence=true` and awaits bounded broker acknowledgement (`acks=all`, `request.timeout.ms=1000`, `delivery.timeout.ms=1800 < sendTimeoutMs=2000`): definite broker rejections immediately run `rollback_deduct.lua` and return `503`, whereas ambiguous `TimeoutException`s preserve the Redis deduction and mark `idemKey` as `UNCERTAIN|<txNo>|<amount>|<requestHash>` so matching client retries reuse the exact same `txNo` without double-deduction.
+   - `BatchLedgerConsumer` wraps deserialization in `ErrorHandlingDeserializer`, locks affected accounts in **strict `account_id ASC` order** (matching Path A's dynamic `saveAccountsInIdOrder` flush order to eliminate AB-BA deadlocks), deduplicates redeliveries, routes deterministic structurally invalid poison payloads (`NonRetryablePoisonRecordException`) with zero retries straight to `ledger.micro.charges.dlq`, and isolates transient DB/underflow failures per record via prefix commit + `BatchListenerFailedException`.
+   - **16-Way System Sub-Account Sharding (`SYS_REVENUE_CNY_00..15` / `SYS_CLEARING_CNY_00..15`)**: Deterministically shards platform counterparty accounts by `accountId % 16` and acquires `PESSIMISTIC_WRITE` (`SELECT ... FOR UPDATE`) on the shard row (while keeping `@Version` CAS on user wallets), eliminating both single-row hotspot locks and shared-counterparty CAS rollback storms.
+6. **Multi-Instance Safe T+0 Reconciliation, Live-Recompute Compensation & CAS Redis Drift Self-Healing**:
+   - Protected across replicas by a Redis distributed lock (`ledger:recon:lock` via Lua release; manual triggers return `409 RECONCILIATION_IN_PROGRESS`), cross-node suspected-drift state in Redis Hash (`ledger:recon:suspected_drift`), and DB-level `uk_recon_open_anomaly` uniqueness per `(accountId, bucket)`.
+   - `computeGlobalNetSum()` and `findDiscrepantAccounts()` run inside a single `ISOLATION_REPEATABLE_READ`, `readOnly = true` transaction for point-in-time MVCC snapshot consistency even under MySQL `READ-COMMITTED`, opening separate `REQUIRES_NEW` write transactions only when anomalies exist.
+   - `POST /api/v1/reconciliation/{id}/compensate` recomputes **live `SUM(CREDIT - DEBIT)` inside the pessimistic row lock**: if `liveDiff == 0` (already self-resolved), it transitions cleanly to `RESOLVED` without creating any phantom 1-cent `ADJUSTMENT` transaction; otherwise it emits an audited `ADJUSTMENT` aligning balances to immutable journal truth without overwriting post-detection activity.
    - **Non-Transactional Paginated Two-Pass CAS Redis Drift Repair**: Runs outside MySQL transactions in 200-wallet pages and repairs persistent 2-pass drift using `cas_sync_balance.lua` (only overwriting Redis if the value still matches the observed drifted value, never clobbering live traffic).
 
 ---
@@ -92,7 +93,7 @@ Interactive Swagger UI is served at **`http://localhost:8080/swagger-ui.html`** 
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/accounts` | Open `CNY` user wallet (tenant-scoped idempotency) & initialize Redis balance cache |
+| `POST` | `/api/v1/accounts` | Open `CNY` user wallet with persisted `Idempotency-Key` + SHA-256 `request_hash` (`201` created, `200` replay, `409` mismatch) & initialize Redis balance cache |
 | `GET` | `/api/v1/accounts/{accountId}` | Query real-time available & frozen account balances |
 | `POST` | `/api/v1/deposits` | Strong-consistency deposit with balanced double-entry journal |
 | `POST` | `/api/v1/charges/direct` | Strong-consistency direct debit with `@Version` CAS + cross-path Redis reservation |
